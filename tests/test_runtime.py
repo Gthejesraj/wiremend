@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import sys
@@ -9,6 +10,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import FrameType
+from typing import cast
 
 import httpx
 import pytest
@@ -20,7 +23,7 @@ from wiremend.github.publisher import publish_migration_pr
 from wiremend.migration.patcher import apply_edits_to_source
 from wiremend.models import MigrationSafety, PublicationStatus, SourceEdit
 from wiremend.monitoring.fingerprint import canonical_spec_hash
-from wiremend.runtime import capture_http
+from wiremend.runtime import capture_http, source_map
 from wiremend.runtime.cassette import (
     cassette_from_evidence,
     cassette_without_parameter,
@@ -59,6 +62,23 @@ SECRET_STRINGS = (
     "example-refresh-token",
     "private-key-material",
 )
+
+
+def _frame_info(
+    filename: str,
+    *,
+    line: int = 1,
+    function: str = "call",
+    code_context: list[str] | None = None,
+) -> inspect.FrameInfo:
+    return inspect.FrameInfo(
+        cast(FrameType, None),
+        filename,
+        line,
+        function,
+        code_context,
+        None,
+    )
 
 
 class FakeGitHubClient:
@@ -429,6 +449,58 @@ def test_source_location_has_repo_relative_path(tmp_path: Path) -> None:
     assert location is not None
     assert location.file_path.endswith("tests/test_runtime.py")
     assert "/Users/" not in location.file_path
+
+
+@pytest.mark.parametrize(
+    "synthetic_filename",
+    (
+        "<frozen runpy>",
+        "<frozen importlib._bootstrap>",
+        "<frozen importlib._bootstrap_external>",
+        "<string>",
+        "<stdin>",
+    ),
+)
+def test_synthetic_stack_frame_skipped_for_repository_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    synthetic_filename: str,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    app = repo / "app.py"
+    app.write_text("def send_message():\n    pass\n", encoding="utf-8")
+    stack = [
+        _frame_info("<ignored>"),
+        _frame_info("<ignored>"),
+        _frame_info(synthetic_filename, line=88, function="_run_code"),
+        _frame_info(str(app), line=2, function="send_message"),
+    ]
+    monkeypatch.setattr(inspect, "stack", lambda: stack)
+
+    location = source_map.find_source_location(repo)
+
+    assert location == SourceLocation(file_path="app.py", line=2, function="send_message")
+
+
+def test_synthetic_and_external_stack_frames_return_no_source_location(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    external = tmp_path / "external.py"
+    external.write_text("def call():\n    pass\n", encoding="utf-8")
+    stack = [
+        _frame_info("<ignored>"),
+        _frame_info("<ignored>"),
+        _frame_info("<string>", line=1, function="<module>"),
+        _frame_info("<stdin>", line=1, function="<module>"),
+        _frame_info(str(external), line=2, function="call"),
+    ]
+    monkeypatch.setattr(inspect, "stack", lambda: stack)
+
+    assert source_map.find_source_location(repo) is None
 
 
 def test_source_outside_repo_rejected(tmp_path: Path) -> None:

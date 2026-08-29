@@ -51,7 +51,11 @@ def resolve_source_location(repository_root: Path, location: SourceLocation) -> 
 
 
 def _location_from_frame(root: Path, frame_info: inspect.FrameInfo) -> SourceLocation | None:
+    if _is_synthetic_filename(frame_info.filename):
+        return None
     path = Path(frame_info.filename).resolve()
+    if not path.is_file():
+        return None
     if _is_tooling_path(path, root):
         return None
     if not path.is_relative_to(root):
@@ -64,6 +68,11 @@ def _location_from_frame(root: Path, frame_info: inspect.FrameInfo) -> SourceLoc
         line=frame_info.lineno,
         function=frame_info.function,
     )
+
+
+def _is_synthetic_filename(filename: str) -> bool:
+    stripped = filename.strip()
+    return stripped.startswith("<") and stripped.endswith(">")
 
 
 def _is_tooling_path(path: Path, root: Path) -> bool:
