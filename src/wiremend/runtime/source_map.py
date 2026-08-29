@@ -52,7 +52,7 @@ def resolve_source_location(repository_root: Path, location: SourceLocation) -> 
 
 def _location_from_frame(root: Path, frame_info: inspect.FrameInfo) -> SourceLocation | None:
     path = Path(frame_info.filename).resolve()
-    if _is_tooling_path(path):
+    if _is_tooling_path(path, root):
         return None
     if not path.is_relative_to(root):
         return None
@@ -66,9 +66,11 @@ def _location_from_frame(root: Path, frame_info: inspect.FrameInfo) -> SourceLoc
     )
 
 
-def _is_tooling_path(path: Path) -> bool:
+def _is_tooling_path(path: Path, root: Path) -> bool:
     parts = set(path.parts)
-    if "wiremend" in parts or "requests" in parts or "httpx" in parts:
+    if "requests" in parts or "httpx" in parts:
+        return True
+    if path.is_relative_to(root / "src" / "wiremend"):
         return True
     if path.is_relative_to(_STDLIB):
         return True
