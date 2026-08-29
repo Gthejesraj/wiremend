@@ -1,0 +1,43 @@
+openapi: 3.0.0
+info:
+  title: Payment API
+  version: 2.0.0
+paths:
+  /v1/payments:
+    post:
+      parameters:
+        - name: idempotency_key
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PaymentRequest"
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+components:
+  schemas:
+    PaymentRequest:
+      type: object
+      required:
+        - amount
+        - currency
+      properties:
+        amount:
+          type: integer
+        currency:
+          type: string
+    Payment:
+      type: object
+      properties:
+        id:
+          type: string

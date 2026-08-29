@@ -1,0 +1,41 @@
+{
+  "openapi": "3.0.0",
+  "info": {
+    "title": "WireMend Runtime Demo API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/messages": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["model", "messages"],
+                "properties": {
+                  "model": {"type": "string"},
+                  "temperature": {"type": "number"},
+                  "messages": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "role": {"type": "string"},
+                        "content": {"type": "string"}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "Message accepted"},
+          "400": {"description": "Invalid request"}
+        }
+      }
+    }
+  }
+}
