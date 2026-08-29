@@ -26,7 +26,11 @@ def main() -> None:
     workspace = Path(".wiremend/runtime/demo_workspace").resolve()
     if workspace.exists():
         shutil.rmtree(workspace)
-    shutil.copytree(ROOT, workspace, ignore=shutil.ignore_patterns(".venv", ".git", "__pycache__"))
+    shutil.copytree(
+        ROOT,
+        workspace,
+        ignore=shutil.ignore_patterns(".venv", ".git", ".wiremend", "__pycache__"),
+    )
     demo = workspace / "examples" / "runtime_demo"
     events = demo / ".wiremend" / "runtime" / "events.jsonl"
     port = _free_port()

@@ -107,7 +107,9 @@ WireMend does not perform hosted monitoring, automatic merging, or fully autonom
 
 ## Why It Exists
 
-External APIs change. When they do, application teams need to know whether the change is breaking, which code may be affected, and whether CI should fail before production does. WireMend aims to become Dependabot for APIs, starting with a deterministic core that is easy to test and trust.
+External APIs change. Sometimes the contract changes first. Sometimes production behavior changes while the OpenAPI document stays exactly the same.
+
+WireMend is built around that second case as much as the first: it can repair API integrations from the failure itself, using sanitized runtime evidence to locate the source call, generate a narrow migration, and replay the observed failure before claiming improvement.
 
 ## Current Capabilities
 
@@ -784,34 +786,37 @@ V1 supports a focused OpenAPI 3.x subset:
 - Remote HTTP `$ref` references are not resolved; WireMend reports a warning.
 - Composed schemas such as `oneOf`, `anyOf`, and `allOf` are not fully supported.
 - The Python scanner does not perform full data-flow analysis.
-- Only Python repositories are scanned in V1.
+- WireMend is Python-first in v0.1.0.
 - Impact results are likely matches, not proof that a migration is required.
 - Migration patches are limited to direct dictionary payloads and local dictionary assignments.
 - `dict(...)` payload rewriting is not implemented yet.
-- PR publishing supports GitHub token authentication only; GitHub App support is future work.
+- PR publishing supports GitHub token authentication only in v0.1.0.
 - WireMend can run remote watches locally or from generated GitHub Actions, but it is not a hosted monitoring service.
-- Remote duplicate detection currently checks local WireMend branches before publishing.
-- Runtime capture currently targets `requests`, synchronous `httpx`, and best-effort `httpx.AsyncClient`; browser, JavaScript, Java, and Go instrumentation are future work.
+- Remote duplicate detection depends on GitHub API availability; unknown remote state blocks publication.
+- Runtime capture currently targets `requests`, synchronous `httpx`, and best-effort `httpx.AsyncClient`.
 - Runtime replay defaults to local/test hosts only and does not persist replay credentials.
 - Runtime autofix currently supports one narrow unsupported-keyword removal rule.
+- WireMend is not a full PII detection system.
+- A successful replay proves the observed failure was reproduced and removed, not complete application correctness.
 - WireMend never merges PRs or deploys code.
 
 ## Roadmap
 
-- LLM migration planner
-- Code patch generator
-- Sandboxed test runner
-- GitHub App integration
-- Existing remote PR lookup and richer duplicate detection
-- API provider monitoring
-- Changelog ingestion
-- OpenAPI URL monitoring
-- Runtime evidence import from OpenTelemetry, Sentry, Datadog, gateways, and trace logs
-- Confidence scoring improvements
-- Migration memory
-- Multi-language repository scanning
+- Broader OpenAPI schema coverage.
+- More deterministic Python migration rules.
+- Richer runtime replay comparison reports.
+- Better source mapping for layered client wrappers.
+- More complete documentation for provider-specific API drift patterns.
 
 ## Development
+
+Local setup:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]'
+```
 
 Run tests:
 
@@ -829,6 +834,35 @@ Run type checks:
 
 ```bash
 mypy
+```
+
+See `CONTRIBUTING.md` for contributor expectations and test rules.
+
+## Contributing
+
+Bug reports, focused feature requests, and sanitized runtime compatibility
+reports are welcome through the GitHub issue templates. Please do not include
+credentials, tokens, raw runtime payloads, or private API data.
+
+See `CONTRIBUTING.md` for local setup, testing expectations, architecture, and
+security rules for contributions.
+
+## Release Preparation
+
+Release notes draft: `docs/release-notes-v0.1.0.md`.
+
+Screen-recording demo script: `docs/demo-script.md`.
+
+Recommended GitHub description:
+
+```text
+Repair API integrations from contracts and runtime evidence.
+```
+
+Recommended topics:
+
+```text
+api, openapi, developer-tools, api-migration, runtime, python, observability, code-repair, ai-agents, github-actions
 ```
 
 ## License
