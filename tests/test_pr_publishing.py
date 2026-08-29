@@ -10,7 +10,7 @@ import yaml
 from typer.testing import CliRunner
 
 from wiremend.agent.models import AgentMigrationRequest, AgentMigrationResponse, AgentSourceEdit
-from wiremend.cli import app, run_migrate
+from wiremend.cli import app, run_migrate, run_retry_pr
 from wiremend.git.errors import GitError
 from wiremend.git.repository import GitRepository, generate_branch_name, parse_github_remote
 from wiremend.github.client import GitHubClient
@@ -20,9 +20,21 @@ from wiremend.models import MigrationResult, PublicationStatus
 
 
 class FakeGitHubClient:
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail: bool = False,
+        pull_requests: tuple[PullRequestResult, ...] = (),
+        remote_branches: tuple[str, ...] = (),
+        lookup_fail: bool = False,
+    ) -> None:
         self.fail = fail
+        self.pull_requests = pull_requests
+        self.remote_branches = set(remote_branches)
+        self.lookup_fail = lookup_fail
         self.calls: list[PullRequestRequest] = []
+        self.find_calls: list[tuple[str, str, str, str | None]] = []
+        self.branch_calls: list[tuple[str, str, str]] = []
 
     def create_pull_request(self, request: PullRequestRequest) -> PullRequestResult:
         self.calls.append(request)
@@ -33,7 +45,32 @@ class FakeGitHubClient:
             url=f"https://github.com/{request.owner}/{request.repo}/pull/42",
             title=request.title,
             draft=request.draft,
+            state="open",
+            head=request.head,
+            base=request.base,
         )
+
+    def find_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        head_branch: str,
+        state: str | None = None,
+    ) -> list[PullRequestResult]:
+        self.find_calls.append((owner, repo, head_branch, state))
+        if self.lookup_fail:
+            raise ValueError("simulated GitHub timeout")
+        return [
+            pr
+            for pr in self.pull_requests
+            if pr.head in {None, head_branch} and (state in {None, "all"} or pr.state == state)
+        ]
+
+    def remote_branch_exists(self, owner: str, repo: str, branch: str) -> bool:
+        self.branch_calls.append((owner, repo, branch))
+        if self.lookup_fail:
+            raise ValueError("simulated GitHub timeout")
+        return branch in self.remote_branches
 
 
 class FakeAgentProvider:
@@ -377,6 +414,257 @@ def test_pr_failure_after_push_exits_nonzero(tmp_path: Path) -> None:
 
     assert result.publication is not None
     assert result.publication.status is PublicationStatus.PUSHED_PR_FAILED
+
+
+def test_remote_open_pr_returns_already_reported_without_duplicate(tmp_path: Path) -> None:
+    repo, old_spec, new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=42,
+                url="https://github.com/acme/widgets/pull/42",
+                title="WireMend",
+                draft=False,
+                state="open",
+                head=branch,
+                base="main",
+            ),
+        )
+    )
+
+    result = _publish(old_spec, new_spec, repo, github_client=client, branch_name=branch)
+
+    assert result.publication is not None
+    assert result.publication.status is PublicationStatus.ALREADY_REPORTED
+    assert result.publication.pull_request is not None
+    assert result.publication.pull_request.number == 42
+    assert client.calls == []
+    assert "currency" not in (repo / "app.py").read_text(encoding="utf-8")
+
+
+def test_remote_branch_without_pr_recovers_without_new_commit_or_push(tmp_path: Path) -> None:
+    repo, old_spec, new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    before = _git(repo, "rev-parse", "HEAD")
+    client = FakeGitHubClient(remote_branches=(branch,))
+
+    result = _publish(old_spec, new_spec, repo, github_client=client, branch_name=branch)
+
+    assert result.publication is not None
+    assert result.publication.status is PublicationStatus.PR_RECOVERED
+    assert len(client.calls) == 1
+    assert _git(repo, "rev-parse", "HEAD") == before
+    assert _git(repo, "branch", "--list", branch) == ""
+    assert "currency" not in (repo / "app.py").read_text(encoding="utf-8")
+
+
+def test_closed_matching_pr_prevents_replacement(tmp_path: Path) -> None:
+    repo, old_spec, new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=43,
+                url="https://github.com/acme/widgets/pull/43",
+                title="WireMend",
+                draft=False,
+                state="closed",
+                head=branch,
+                base="main",
+            ),
+        )
+    )
+
+    result = _publish(old_spec, new_spec, repo, github_client=client, branch_name=branch)
+
+    assert result.publication is not None
+    assert result.publication.status is PublicationStatus.PREVIOUS_REPORT_CLOSED
+    assert client.calls == []
+
+
+def test_merged_matching_pr_prevents_stale_checkout_duplicate(tmp_path: Path) -> None:
+    repo, old_spec, new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=44,
+                url="https://github.com/acme/widgets/pull/44",
+                title="WireMend",
+                draft=False,
+                state="closed",
+                head=branch,
+                base="main",
+                merged=True,
+            ),
+        )
+    )
+
+    result = _publish(old_spec, new_spec, repo, github_client=client, branch_name=branch)
+
+    assert result.publication is not None
+    assert result.publication.status is PublicationStatus.PREVIOUS_REPORT_MERGED
+    assert client.calls == []
+
+
+def test_multiple_matching_prs_produce_publication_conflict(tmp_path: Path) -> None:
+    repo, old_spec, new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=45,
+                url="https://github.com/acme/widgets/pull/45",
+                title="WireMend A",
+                draft=False,
+                state="open",
+                head=branch,
+            ),
+            PullRequestResult(
+                number=46,
+                url="https://github.com/acme/widgets/pull/46",
+                title="WireMend B",
+                draft=False,
+                state="open",
+                head=branch,
+            ),
+        )
+    )
+
+    result = _publish(old_spec, new_spec, repo, github_client=client, branch_name=branch)
+
+    assert result.publication is not None
+    assert result.publication.status is PublicationStatus.PUBLICATION_CONFLICT
+    assert client.calls == []
+
+
+def test_remote_state_unknown_blocks_publication(tmp_path: Path) -> None:
+    repo, old_spec, new_spec = _case(tmp_path)
+    client = FakeGitHubClient(lookup_fail=True)
+
+    result = _publish(old_spec, new_spec, repo, github_client=client)
+
+    assert result.publication is not None
+    assert result.publication.status is PublicationStatus.REMOTE_STATE_UNKNOWN
+    assert client.calls == []
+
+
+def test_pr_metadata_contains_fingerprint_trigger_and_no_secrets(tmp_path: Path) -> None:
+    repo, old_spec, new_spec = _case(tmp_path)
+    result = _plan(old_spec, new_spec, repo)
+
+    body = build_pr_body(
+        result,
+        title="WireMend",
+        draft=False,
+        fingerprint="d41a31fe",
+        metadata_api="payments",
+        trigger="contract",
+    )
+
+    assert "<!-- wiremend" in body
+    assert "api=payments" in body
+    assert "fingerprint=d41a31fe" in body
+    assert "trigger=contract" in body
+    assert "GITHUB_TOKEN" not in body
+    assert "Bearer " not in body
+
+
+def test_retry_pr_succeeds_from_existing_remote_branch(tmp_path: Path) -> None:
+    repo, _old_spec, _new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    client = FakeGitHubClient(remote_branches=(branch,))
+
+    publication = run_retry_pr(
+        repo=repo,
+        fingerprint="d41a31fe",
+        api="payments",
+        runtime_provider=None,
+        github_client=client,
+    )
+
+    assert publication.status is PublicationStatus.PR_RECOVERED
+    assert client.calls[0].head == branch
+
+
+def test_retry_pr_dry_run_makes_no_mutation(tmp_path: Path) -> None:
+    repo, _old_spec, _new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    client = FakeGitHubClient(remote_branches=(branch,))
+
+    publication = run_retry_pr(
+        repo=repo,
+        fingerprint="d41a31fe",
+        api="payments",
+        runtime_provider=None,
+        dry_run=True,
+        github_client=client,
+    )
+
+    assert publication.status is PublicationStatus.REMOTE_BRANCH_ONLY
+    assert client.calls == []
+
+
+def test_retry_pr_refuses_when_open_pr_exists(tmp_path: Path) -> None:
+    repo, _old_spec, _new_spec = _case(tmp_path)
+    branch = "wiremend/payments-d41a31fe"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=47,
+                url="https://github.com/acme/widgets/pull/47",
+                title="WireMend",
+                draft=False,
+                state="open",
+                head=branch,
+            ),
+        )
+    )
+
+    publication = run_retry_pr(
+        repo=repo,
+        fingerprint="d41a31fe",
+        api="payments",
+        runtime_provider=None,
+        github_client=client,
+    )
+
+    assert publication.status is PublicationStatus.ALREADY_REPORTED
+    assert client.calls == []
+
+
+def test_retry_pr_refuses_missing_remote_branch(tmp_path: Path) -> None:
+    repo, _old_spec, _new_spec = _case(tmp_path)
+    client = FakeGitHubClient()
+
+    publication = run_retry_pr(
+        repo=repo,
+        fingerprint="d41a31fe",
+        api="payments",
+        runtime_provider=None,
+        github_client=client,
+    )
+
+    assert publication.status is PublicationStatus.PUBLICATION_FAILED
+    assert client.calls == []
+
+
+def test_runtime_retry_pr_uses_runtime_fingerprint_branch(tmp_path: Path) -> None:
+    repo, _old_spec, _new_spec = _case(tmp_path)
+    branch = "wiremend/runtime-demo-api-8e34a921"
+    client = FakeGitHubClient(remote_branches=(branch,))
+
+    publication = run_retry_pr(
+        repo=repo,
+        fingerprint="8e34a921",
+        api=None,
+        runtime_provider="demo-api",
+        github_client=client,
+    )
+
+    assert publication.status is PublicationStatus.PR_RECOVERED
+    assert client.calls[0].head == branch
 
 
 class BadAgentProvider:

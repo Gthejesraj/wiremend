@@ -49,6 +49,15 @@ class PublicationStatus(StrEnum):
     DRY_RUN = "dry_run"
     CREATED = "created"
     PUSHED_PR_FAILED = "pushed_pr_failed"
+    NOT_PUBLISHED = "not_published"
+    ALREADY_REPORTED = "already_reported"
+    REMOTE_BRANCH_ONLY = "remote_branch_only"
+    PR_RECOVERED = "pr_recovered"
+    PREVIOUS_REPORT_CLOSED = "previous_report_closed"
+    PREVIOUS_REPORT_MERGED = "previous_report_merged"
+    PUBLICATION_CONFLICT = "publication_conflict"
+    REMOTE_STATE_UNKNOWN = "remote_state_unknown"
+    PUBLICATION_FAILED = "publication_failed"
 
 
 class ImpactConfidence(StrEnum):
@@ -223,6 +232,10 @@ class PullRequestPublication(BaseModel):
     url: str
     title: str
     draft: bool
+    state: str = "open"
+    head: str | None = None
+    base: str | None = None
+    merged: bool = False
 
 
 class PublicationResult(BaseModel):
@@ -236,7 +249,9 @@ class PublicationResult(BaseModel):
     title: str
     body: str
     files: tuple[str, ...]
+    fingerprint: str | None = None
     pull_request: PullRequestPublication | None = None
+    pull_requests: tuple[PullRequestPublication, ...] = ()
     message: str | None = None
 
 

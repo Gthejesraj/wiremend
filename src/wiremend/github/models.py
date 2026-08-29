@@ -22,3 +22,7 @@ class PullRequestResult(BaseModel):
     url: str
     title: str
     draft: bool
+    state: str = "open"
+    head: str | None = None
+    base: str | None = None
+    merged: bool = False

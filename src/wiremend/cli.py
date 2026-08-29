@@ -13,7 +13,11 @@ from wiremend.github.auth import github_token_from_env
 from wiremend.github.client import GitHubClient
 from wiremend.github.client_http import TokenGitHubClient
 from wiremend.github.models import PullRequestRequest, PullRequestResult
-from wiremend.github.publisher import publish_migration_pr
+from wiremend.github.publisher import (
+    build_recovery_pr_body,
+    publish_migration_pr,
+    retry_publication_pr,
+)
 from wiremend.impact.scanner import scan_repository
 from wiremend.migration.patcher import (
     apply_approved_migration_proposals,
@@ -26,6 +30,8 @@ from wiremend.models import (
     ChangeSeverity,
     MigrationResult,
     MigrationSafety,
+    MigrationSummary,
+    PublicationResult,
     PublicationStatus,
     ScanResult,
     ScanSummary,
@@ -258,6 +264,68 @@ def watch(
         raise typer.Exit(2)
 
     if _watch_exit_requires_attention(result):
+        raise typer.Exit(1)
+
+
+@app.command("retry-pr")
+def retry_pr(
+    fingerprint: Annotated[
+        str,
+        typer.Option("--fingerprint", help="Expected WireMend publication fingerprint"),
+    ],
+    api: Annotated[
+        str | None,
+        typer.Option("--api", help="Contract monitor API name"),
+    ] = None,
+    runtime_provider: Annotated[
+        str | None,
+        typer.Option("--runtime-provider", help="Runtime evidence provider name"),
+    ] = None,
+    repo: Annotated[
+        Path,
+        typer.Option("--repo", exists=True, file_okay=False, readable=True),
+    ] = Path("."),
+    draft_pr: Annotated[
+        bool,
+        typer.Option("--draft-pr", help="Recover the GitHub pull request as a draft"),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Query remote state without creating a pull request"),
+    ] = False,
+    output_format: Annotated[
+        str,
+        typer.Option("--format", help="Output format: text or json"),
+    ] = "text",
+) -> None:
+    """Recover a missing PR from an already-pushed WireMend branch."""
+    try:
+        publication = run_retry_pr(
+            repo=repo,
+            fingerprint=fingerprint,
+            api=api,
+            runtime_provider=runtime_provider,
+            draft_pr=draft_pr,
+            dry_run=dry_run,
+        )
+    except (ValueError, GitError) as exc:
+        typer.echo(f"WireMend error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+    result = MigrationResult(
+        summary=_empty_migration_summary(),
+        migrations=(),
+        publication=publication,
+    )
+    if output_format == "json":
+        typer.echo(render_migration_json(result), nl=False)
+    elif output_format == "text":
+        typer.echo("\n".join(_render_retry_pr_console(publication)) + "\n", nl=False)
+    else:
+        typer.echo(f"WireMend error: unsupported output format: {output_format}", err=True)
+        raise typer.Exit(2)
+
+    if _publication_exit_requires_attention(publication.status):
         raise typer.Exit(1)
 
 
@@ -499,6 +567,50 @@ def run_watch(
     return watch_config(repo, config, api_name=api_name, dry_run=dry_run)
 
 
+def run_retry_pr(
+    *,
+    repo: Path,
+    fingerprint: str,
+    api: str | None,
+    runtime_provider: str | None,
+    draft_pr: bool = False,
+    dry_run: bool = False,
+    github_client: GitHubClient | None = None,
+) -> PublicationResult:
+    if (api is None) == (runtime_provider is None):
+        raise ValueError("Specify exactly one of --api or --runtime-provider.")
+    if not fingerprint:
+        raise ValueError("--fingerprint is required.")
+    if runtime_provider is not None:
+        branch = f"wiremend/runtime-{runtime_provider}-{fingerprint}"
+        title = f"WireMend: recover runtime {runtime_provider} migration {fingerprint}"
+        body = build_recovery_pr_body(
+            fingerprint=fingerprint,
+            trigger="runtime",
+            provider=runtime_provider,
+        )
+    else:
+        assert api is not None
+        branch = f"wiremend/{api}-{fingerprint}"
+        title = f"WireMend: recover {api} migration {fingerprint}"
+        body = build_recovery_pr_body(
+            fingerprint=fingerprint,
+            trigger="contract",
+            api=api,
+        )
+    client = github_client or TokenGitHubClient(github_token_from_env())
+    return retry_publication_pr(
+        repo,
+        client,
+        branch=branch,
+        fingerprint=fingerprint,
+        title=title,
+        body=body,
+        draft=draft_pr,
+        dry_run=dry_run,
+    )
+
+
 def run_runtime_inspect(events: Path) -> RuntimeInspectResult:
     loaded = load_events(events)
     return RuntimeInspectResult(events=loaded, clusters=cluster_failures(loaded))
@@ -557,8 +669,7 @@ def _migration_exit_requires_attention(result: MigrationResult) -> bool:
         return True
     if (
         result.publication is not None
-        and result.publication.status
-        not in {PublicationStatus.CREATED, PublicationStatus.DRY_RUN}
+        and _publication_exit_requires_attention(result.publication.status)
     ):
         return True
     return any(
@@ -581,9 +692,54 @@ def _watch_exit_requires_attention(result: WatchResult) -> bool:
             WatchStatus.NEEDS_REVIEW,
             WatchStatus.VALIDATION_FAILED,
             WatchStatus.FETCH_FAILED,
+            WatchStatus.PREVIOUS_REPORT_CLOSED,
+            WatchStatus.PREVIOUS_REPORT_MERGED,
+            WatchStatus.PUBLICATION_CONFLICT,
+            WatchStatus.REMOTE_STATE_UNKNOWN,
+            WatchStatus.PUBLICATION_FAILED,
         }
         for api in result.apis
     )
+
+
+def _publication_exit_requires_attention(status: PublicationStatus) -> bool:
+    return status not in {
+        PublicationStatus.CREATED,
+        PublicationStatus.DRY_RUN,
+        PublicationStatus.ALREADY_REPORTED,
+        PublicationStatus.PR_RECOVERED,
+        PublicationStatus.REMOTE_BRANCH_ONLY,
+    }
+
+
+def _empty_migration_summary() -> MigrationSummary:
+    return MigrationSummary(
+        safe_autofixes=0,
+        needs_review=0,
+        unsupported=0,
+        already_compatible=0,
+    )
+
+
+def _render_retry_pr_console(publication: PublicationResult) -> list[str]:
+    lines = [
+        "WireMend",
+        "",
+        f"Publication: {publication.status.value}",
+        f"Fingerprint: {publication.fingerprint or 'unknown'}",
+        f"Branch: {publication.branch}",
+    ]
+    if publication.pull_request is not None:
+        lines.extend(
+            [
+                "",
+                f"PR #{publication.pull_request.number}",
+                publication.pull_request.url,
+            ]
+        )
+    if publication.message:
+        lines.extend(["", publication.message])
+    return lines
 
 
 def _agent_provider(provider_name: str, model: str | None) -> AgentProvider:
@@ -598,3 +754,17 @@ class _DryRunGitHubClient:
         del request
         msg = "Dry-run GitHub client must not be called."
         raise RuntimeError(msg)
+
+    def find_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        head_branch: str,
+        state: str | None = None,
+    ) -> list[PullRequestResult]:
+        del owner, repo, head_branch, state
+        return []
+
+    def remote_branch_exists(self, owner: str, repo: str, branch: str) -> bool:
+        del owner, repo, branch
+        return False

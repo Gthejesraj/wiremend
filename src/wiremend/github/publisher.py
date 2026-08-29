@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from wiremend.git.errors import GitError
+from wiremend.git.models import GitRemote
 from wiremend.git.repository import GitRepository, generate_branch_name
 from wiremend.github.client import GitHubClient
-from wiremend.github.models import PullRequestRequest
+from wiremend.github.models import PullRequestRequest, PullRequestResult
 from wiremend.migration.patcher import apply_approved_migration_proposals
 from wiremend.models import (
     MigrationProposal,
@@ -31,6 +33,10 @@ def publish_migration_pr(
     branch_prefix: str | None = None,
     extra_edits: tuple[SourceEdit, ...] = (),
     extra_files: tuple[str, ...] = (),
+    fingerprint: str | None = None,
+    metadata_api: str | None = None,
+    metadata_provider: str | None = None,
+    trigger: str = "contract",
 ) -> PublicationResult:
     _ensure_publishable(result, approve_agent=approve_agent)
     repo = GitRepository(repo_path)
@@ -39,10 +45,16 @@ def publish_migration_pr(
     remote = repo.remote()
     base_branch = repo.current_branch()
     branch = branch_name or _unique_branch(repo, branch_prefix or _default_branch(result))
-    if branch_name is not None and repo.branch_exists(branch_name):
-        raise GitError(f"Branch already exists: {branch_name}")
     title = pr_title or _default_title(result)
-    body = build_pr_body(result, title=title, draft=draft)
+    body = build_pr_body(
+        result,
+        title=title,
+        draft=draft,
+        fingerprint=fingerprint,
+        metadata_api=metadata_api,
+        metadata_provider=metadata_provider,
+        trigger=trigger,
+    )
     files = tuple(sorted({*_owned_files(result), *extra_files}))
 
     if dry_run:
@@ -53,8 +65,37 @@ def publish_migration_pr(
             title=title,
             body=body,
             files=files,
+            fingerprint=fingerprint,
             message="PR dry run only; no branch, commit, push, or network call was performed.",
         )
+
+    remote_publication = inspect_remote_publication(
+        client,
+        remote,
+        branch,
+        base_branch=base_branch,
+        title=title,
+        body=body,
+        files=files,
+        fingerprint=fingerprint,
+    )
+    if remote_publication.status is PublicationStatus.REMOTE_BRANCH_ONLY:
+        return _create_recovery_pull_request(
+            client,
+            remote,
+            branch=branch,
+            base_branch=base_branch,
+            title=title,
+            body=body,
+            files=files,
+            draft=draft,
+            fingerprint=fingerprint,
+        )
+    if remote_publication.status is not PublicationStatus.NOT_PUBLISHED:
+        return remote_publication
+
+    if branch_name is not None and repo.branch_exists(branch_name):
+        raise GitError(f"Branch already exists: {branch_name}")
 
     original_branch = base_branch
     try:
@@ -95,6 +136,7 @@ def publish_migration_pr(
             title=title,
             body=body,
             files=files,
+            fingerprint=fingerprint,
             message=(
                 f"Migration commit pushed successfully, but GitHub PR creation failed: {exc}. "
                 f"Remote branch: {branch}"
@@ -109,16 +151,208 @@ def publish_migration_pr(
         title=title,
         body=body,
         files=files,
-        pull_request=PullRequestPublication(
-            number=pull_request.number,
-            url=pull_request.url,
-            title=pull_request.title,
-            draft=pull_request.draft,
-        ),
+        fingerprint=fingerprint,
+        pull_request=_publication_from_pr(pull_request),
     )
 
 
-def build_pr_body(result: MigrationResult, *, title: str, draft: bool) -> str:
+def inspect_remote_publication(
+    client: GitHubClient,
+    remote: GitRemote,
+    branch: str,
+    *,
+    base_branch: str,
+    title: str,
+    body: str,
+    files: tuple[str, ...],
+    fingerprint: str | None = None,
+) -> PublicationResult:
+    try:
+        matching = tuple(
+            pr
+            for pr in client.find_pull_requests(remote.owner, remote.repo, branch, state="all")
+            if pr.head in {None, branch}
+        )
+        if len(matching) > 1:
+            publications = tuple(_publication_from_pr(pr) for pr in matching)
+            numbers = ", ".join(f"#{pr.number}" for pr in publications)
+            return PublicationResult(
+                status=PublicationStatus.PUBLICATION_CONFLICT,
+                branch=branch,
+                base_branch=base_branch,
+                title=title,
+                body=body,
+                files=files,
+                fingerprint=fingerprint,
+                pull_requests=publications,
+                message=f"Multiple matching WireMend pull requests exist: {numbers}.",
+            )
+        if matching:
+            pr = matching[0]
+            publication = _publication_from_pr(pr)
+            if pr.state == "open":
+                return PublicationResult(
+                    status=PublicationStatus.ALREADY_REPORTED,
+                    branch=branch,
+                    base_branch=publication.base or base_branch,
+                    title=title,
+                    body=body,
+                    files=files,
+                    fingerprint=fingerprint,
+                    pull_request=publication,
+                    message=(
+                        f"Breaking API change still present. Already reported PR "
+                        f"#{pr.number}; no duplicate pull request created."
+                    ),
+                )
+            if pr.merged:
+                return PublicationResult(
+                    status=PublicationStatus.PREVIOUS_REPORT_MERGED,
+                    branch=branch,
+                    base_branch=publication.base or base_branch,
+                    title=title,
+                    body=body,
+                    files=files,
+                    fingerprint=fingerprint,
+                    pull_request=publication,
+                    message=(
+                        "A previous WireMend PR for this fingerprint was merged. "
+                        "The local checkout may be stale; no duplicate pull request created."
+                    ),
+                )
+            if pr.state == "closed":
+                return PublicationResult(
+                    status=PublicationStatus.PREVIOUS_REPORT_CLOSED,
+                    branch=branch,
+                    base_branch=publication.base or base_branch,
+                    title=title,
+                    body=body,
+                    files=files,
+                    fingerprint=fingerprint,
+                    pull_request=publication,
+                    message=(
+                        "A previous WireMend PR for this fingerprint was closed without merging. "
+                        "No replacement pull request created automatically."
+                    ),
+                )
+            return PublicationResult(
+                status=PublicationStatus.PUBLICATION_CONFLICT,
+                branch=branch,
+                base_branch=base_branch,
+                title=title,
+                body=body,
+                files=files,
+                fingerprint=fingerprint,
+                pull_request=publication,
+                message=f"Unexpected GitHub pull request state: {pr.state}.",
+            )
+        if client.remote_branch_exists(remote.owner, remote.repo, branch):
+            return PublicationResult(
+                status=PublicationStatus.REMOTE_BRANCH_ONLY,
+                branch=branch,
+                base_branch=base_branch,
+                title=title,
+                body=body,
+                files=files,
+                fingerprint=fingerprint,
+                message=f"Remote WireMend branch exists without a pull request: {branch}.",
+            )
+    except ValueError as exc:
+        return PublicationResult(
+            status=PublicationStatus.REMOTE_STATE_UNKNOWN,
+            branch=branch,
+            base_branch=base_branch,
+            title=title,
+            body=body,
+            files=files,
+            fingerprint=fingerprint,
+            message=(
+                "Unable to verify whether this migration has already been published. "
+                f"No new PR was created. GitHub error: {exc}"
+            ),
+        )
+
+    return PublicationResult(
+        status=PublicationStatus.NOT_PUBLISHED,
+        branch=branch,
+        base_branch=base_branch,
+        title=title,
+        body=body,
+        files=files,
+        fingerprint=fingerprint,
+        message="No matching WireMend publication found.",
+    )
+
+
+def retry_publication_pr(
+    repo_path: Path,
+    client: GitHubClient,
+    *,
+    branch: str,
+    fingerprint: str,
+    title: str,
+    body: str,
+    draft: bool = False,
+    dry_run: bool = False,
+) -> PublicationResult:
+    if not branch.startswith("wiremend/"):
+        raise GitError(f"Refusing to recover non-WireMend branch: {branch}")
+    repo = GitRepository(repo_path)
+    repo.validate_repository()
+    remote = repo.remote()
+    base_branch = repo.current_branch()
+    files: tuple[str, ...] = ()
+    state = inspect_remote_publication(
+        client,
+        remote,
+        branch,
+        base_branch=base_branch,
+        title=title,
+        body=body,
+        files=files,
+        fingerprint=fingerprint,
+    )
+    if state.status is not PublicationStatus.REMOTE_BRANCH_ONLY:
+        if state.status is PublicationStatus.NOT_PUBLISHED:
+            return state.model_copy(
+                update={
+                    "status": PublicationStatus.PUBLICATION_FAILED,
+                    "message": f"Remote WireMend branch does not exist: {branch}.",
+                }
+            )
+        return state
+    if dry_run:
+        return state.model_copy(
+            update={
+                "message": (
+                    f"Remote branch: {branch}\nExisting open PR: none\n"
+                    "Action: Would create pull request.\nNo mutation performed."
+                )
+            }
+        )
+    return _create_recovery_pull_request(
+        client,
+        remote,
+        branch=branch,
+        base_branch=base_branch,
+        title=title,
+        body=body,
+        files=files,
+        draft=draft,
+        fingerprint=fingerprint,
+    )
+
+
+def build_pr_body(
+    result: MigrationResult,
+    *,
+    title: str,
+    draft: bool,
+    fingerprint: str | None = None,
+    metadata_api: str | None = None,
+    metadata_provider: str | None = None,
+    trigger: str = "contract",
+) -> str:
     lines = [
         "## API Migration",
         "",
@@ -177,6 +411,42 @@ def build_pr_body(result: MigrationResult, *, title: str, draft: bool) -> str:
     if draft:
         lines.append("This pull request was opened as a draft for review.")
     lines.extend(["", f"PR title: {title}"])
+    if fingerprint is not None:
+        lines.extend(
+            [
+                "",
+                _metadata_comment(
+                    fingerprint=fingerprint,
+                    trigger=trigger,
+                    api=metadata_api,
+                    provider=metadata_provider,
+                ),
+            ]
+        )
+    return "\n".join(lines)
+
+
+def build_recovery_pr_body(
+    *,
+    fingerprint: str,
+    trigger: str,
+    api: str | None = None,
+    provider: str | None = None,
+) -> str:
+    lines = [
+        "## API Migration",
+        "",
+        "WireMend recovered publication from an existing remote branch.",
+        "",
+        "No source edits, commits, pushes, or agent planning were performed during recovery.",
+        "",
+        _metadata_comment(
+            fingerprint=fingerprint,
+            trigger=trigger,
+            api=api,
+            provider=provider,
+        ),
+    ]
     return "\n".join(lines)
 
 
@@ -262,3 +532,87 @@ def _planner_label(proposal: MigrationProposal) -> str:
     if proposal.planner == "agent":
         return f"Agent-assisted ({proposal.provider}, {proposal.model})"
     return "Deterministic"
+
+
+def _create_recovery_pull_request(
+    client: GitHubClient,
+    remote: GitRemote,
+    *,
+    branch: str,
+    base_branch: str,
+    title: str,
+    body: str,
+    files: tuple[str, ...],
+    draft: bool,
+    fingerprint: str | None,
+) -> PublicationResult:
+    if not branch.startswith("wiremend/"):
+        raise GitError(f"Refusing to recover non-WireMend branch: {branch}")
+    request = PullRequestRequest(
+        owner=remote.owner,
+        repo=remote.repo,
+        title=title,
+        body=body,
+        head=branch,
+        base=base_branch,
+        draft=draft,
+    )
+    try:
+        pull_request = client.create_pull_request(request)
+    except ValueError as exc:
+        return PublicationResult(
+            status=PublicationStatus.PUBLICATION_FAILED,
+            branch=branch,
+            base_branch=base_branch,
+            title=title,
+            body=body,
+            files=files,
+            fingerprint=fingerprint,
+            message=f"Remote branch exists, but PR recovery failed: {exc}",
+        )
+    return PublicationResult(
+        status=PublicationStatus.PR_RECOVERED,
+        branch=branch,
+        base_branch=base_branch,
+        title=title,
+        body=body,
+        files=files,
+        fingerprint=fingerprint,
+        pull_request=_publication_from_pr(pull_request),
+        message=f"Recovered pull request from existing remote branch: {branch}.",
+    )
+
+
+def _publication_from_pr(pr: PullRequestResult) -> PullRequestPublication:
+    return PullRequestPublication(
+        number=pr.number,
+        url=pr.url,
+        title=pr.title,
+        draft=pr.draft,
+        state=pr.state,
+        head=pr.head,
+        base=pr.base,
+        merged=pr.merged,
+    )
+
+
+def _metadata_comment(
+    *,
+    fingerprint: str,
+    trigger: str,
+    api: str | None = None,
+    provider: str | None = None,
+) -> str:
+    lines = ["<!-- wiremend"]
+    if api is not None:
+        lines.append(f"api={_metadata_value(api)}")
+    if provider is not None:
+        lines.append(f"provider={_metadata_value(provider)}")
+    lines.append(f"fingerprint={_metadata_value(fingerprint)}")
+    lines.append(f"trigger={_metadata_value(trigger)}")
+    lines.append("-->")
+    return "\n".join(lines)
+
+
+def _metadata_value(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._/-]+", "-", value).strip("-")[:120]

@@ -9,8 +9,10 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
+from wiremend.agent.models import AgentMigrationRequest, AgentMigrationResponse
 from wiremend.cli import app, run_init
 from wiremend.github.models import PullRequestRequest, PullRequestResult
+from wiremend.models import PublicationStatus
 from wiremend.monitoring.config import WireMendConfig, load_config
 from wiremend.monitoring.fetcher import validate_fetch_url
 from wiremend.monitoring.fingerprint import canonical_spec_hash, change_fingerprint
@@ -33,8 +35,19 @@ class FakeFetcher:
 
 
 class FakeGitHubClient:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        pull_requests: tuple[PullRequestResult, ...] = (),
+        remote_branches: tuple[str, ...] = (),
+        lookup_fail: bool = False,
+    ) -> None:
+        self.pull_requests = pull_requests
+        self.remote_branches = set(remote_branches)
+        self.lookup_fail = lookup_fail
         self.calls: list[PullRequestRequest] = []
+        self.find_calls: list[tuple[str, str, str, str | None]] = []
+        self.branch_calls: list[tuple[str, str, str]] = []
 
     def create_pull_request(self, request: PullRequestRequest) -> PullRequestResult:
         self.calls.append(request)
@@ -44,6 +57,28 @@ class FakeGitHubClient:
             title=request.title,
             draft=request.draft,
         )
+
+    def find_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        head_branch: str,
+        state: str | None = None,
+    ) -> list[PullRequestResult]:
+        self.find_calls.append((owner, repo, head_branch, state))
+        if self.lookup_fail:
+            raise ValueError("simulated GitHub timeout")
+        return [
+            pr
+            for pr in self.pull_requests
+            if pr.head in {None, head_branch} and (state in {None, "all"} or pr.state == state)
+        ]
+
+    def remote_branch_exists(self, owner: str, repo: str, branch: str) -> bool:
+        self.branch_calls.append((owner, repo, branch))
+        if self.lookup_fail:
+            raise ValueError("simulated GitHub timeout")
+        return branch in self.remote_branches
 
 
 def test_config_rejects_unknown_fields(tmp_path: Path) -> None:
@@ -221,6 +256,165 @@ def test_watch_detects_existing_local_report_branch(tmp_path: Path) -> None:
     assert result.apis[0].fingerprint == fingerprint
 
 
+def test_watch_detects_existing_remote_open_pr_from_fresh_checkout(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write_snapshot(repo, _old_spec())
+    _git(repo, "add", "--", ".wiremend/specs/payments.json")
+    _git(repo, "commit", "-m", "add wiremend snapshot")
+    fingerprint = _breaking_fingerprint()
+    branch = f"wiremend/payments-{fingerprint}"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=42,
+                url="https://github.com/acme/widgets/pull/42",
+                title="WireMend",
+                draft=True,
+                state="open",
+                head=branch,
+                base="main",
+            ),
+        )
+    )
+    config = _config(_api_config(_snapshot(), pull_request=True))
+
+    result = watch_config(
+        repo,
+        config,
+        fetcher=FakeFetcher({_url(): _breaking_spec()}),
+        github_client=client,
+    )
+
+    api = result.apis[0]
+    assert api.status is WatchStatus.ALREADY_REPORTED
+    assert api.migration is None
+    assert api.publication is not None
+    assert api.publication.status is PublicationStatus.ALREADY_REPORTED
+    assert client.calls == []
+
+
+def test_watch_recovers_remote_branch_without_planning_or_agent(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write_snapshot(repo, _old_spec())
+    _git(repo, "add", "--", ".wiremend/specs/payments.json")
+    _git(repo, "commit", "-m", "add wiremend snapshot")
+    fingerprint = _breaking_fingerprint()
+    branch = f"wiremend/payments-{fingerprint}"
+    client = FakeGitHubClient(remote_branches=(branch,))
+    config = _config(_api_config(_snapshot(), pull_request=True, agent=True))
+
+    result = watch_config(
+        repo,
+        config,
+        fetcher=FakeFetcher({_url(): _breaking_spec()}),
+        github_client=client,
+        agent_provider=ExplodingProvider(),
+    )
+
+    api = result.apis[0]
+    assert api.status is WatchStatus.PR_RECOVERED
+    assert api.migration is None
+    assert api.publication is not None
+    assert api.publication.status is PublicationStatus.PR_RECOVERED
+    assert client.calls[0].head == branch
+    assert "currency" not in (repo / "app.py").read_text(encoding="utf-8")
+
+
+def test_watch_closed_remote_pr_prevents_replacement(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write_snapshot(repo, _old_spec())
+    _git(repo, "add", "--", ".wiremend/specs/payments.json")
+    _git(repo, "commit", "-m", "add wiremend snapshot")
+    fingerprint = _breaking_fingerprint()
+    branch = f"wiremend/payments-{fingerprint}"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=43,
+                url="https://github.com/acme/widgets/pull/43",
+                title="WireMend",
+                draft=True,
+                state="closed",
+                head=branch,
+            ),
+        )
+    )
+    config = _config(_api_config(_snapshot(), pull_request=True))
+
+    result = watch_config(
+        repo,
+        config,
+        fetcher=FakeFetcher({_url(): _breaking_spec()}),
+        github_client=client,
+    )
+
+    assert result.apis[0].status is WatchStatus.PREVIOUS_REPORT_CLOSED
+    assert client.calls == []
+
+
+def test_watch_merged_remote_pr_prevents_stale_checkout_duplicate(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write_snapshot(repo, _old_spec())
+    _git(repo, "add", "--", ".wiremend/specs/payments.json")
+    _git(repo, "commit", "-m", "add wiremend snapshot")
+    fingerprint = _breaking_fingerprint()
+    branch = f"wiremend/payments-{fingerprint}"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=44,
+                url="https://github.com/acme/widgets/pull/44",
+                title="WireMend",
+                draft=True,
+                state="closed",
+                head=branch,
+                merged=True,
+            ),
+        )
+    )
+    config = _config(_api_config(_snapshot(), pull_request=True))
+
+    result = watch_config(
+        repo,
+        config,
+        fetcher=FakeFetcher({_url(): _breaking_spec()}),
+        github_client=client,
+    )
+
+    assert result.apis[0].status is WatchStatus.PREVIOUS_REPORT_MERGED
+    assert client.calls == []
+
+
+def test_watch_remote_state_unknown_blocks_publication(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write_snapshot(repo, _old_spec())
+    _git(repo, "add", "--", ".wiremend/specs/payments.json")
+    _git(repo, "commit", "-m", "add wiremend snapshot")
+    client = FakeGitHubClient(lookup_fail=True)
+    config = _config(_api_config(_snapshot(), pull_request=True))
+
+    result = watch_config(
+        repo,
+        config,
+        fetcher=FakeFetcher({_url(): _breaking_spec()}),
+        github_client=client,
+    )
+
+    assert result.apis[0].status is WatchStatus.REMOTE_STATE_UNKNOWN
+    assert client.calls == []
+
+
+def test_gitignore_protects_generated_runtime_logs_without_hiding_specs() -> None:
+    gitignore = Path(".gitignore").read_text(encoding="utf-8")
+    ignored_lines = set(gitignore.splitlines())
+
+    assert ".wiremend/runtime/events.jsonl" in gitignore
+    assert ".wiremend/runtime/*.jsonl" in gitignore
+    assert ".wiremend/runtime/*.log" in gitignore
+    assert ".wiremend/" not in ignored_lines
+    assert ".wiremend/specs/" not in ignored_lines
+
+
 def test_watch_json_output_contains_status_and_fingerprint(tmp_path: Path) -> None:
     repo = _repo(tmp_path, init_git=False)
     _write_snapshot(repo, _old_spec())
@@ -269,13 +463,31 @@ def _config(api_config: dict[str, object]) -> WireMendConfig:
     return WireMendConfig.model_validate({"version": 1, "apis": {"payments": api_config}})
 
 
-def _api_config(snapshot: Path, *, pull_request: bool) -> dict[str, object]:
+class ExplodingProvider:
+    provider_name = "fake"
+    model_name = "exploding"
+
+    def plan_migration(self, request: AgentMigrationRequest) -> AgentMigrationResponse:
+        del request
+        raise AssertionError("agent planner must not run")
+
+
+def _api_config(snapshot: Path, *, pull_request: bool, agent: bool = False) -> dict[str, object]:
     return {
         "spec_url": _url(),
         "snapshot": str(snapshot),
         "test_command": f"{sys.executable} -c \"print('ok')\"",
+        "agent": {"enabled": agent},
         "pull_request": {"enabled": pull_request, "draft": True},
     }
+
+
+def _breaking_fingerprint() -> str:
+    return change_fingerprint(
+        "payments",
+        canonical_spec_hash(_old_spec()),
+        canonical_spec_hash(_breaking_spec()),
+    )
 
 
 def _repo(tmp_path: Path, *, init_git: bool = True) -> Path:

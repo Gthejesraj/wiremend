@@ -2,9 +2,41 @@
 
 Repair API integrations from contracts and runtime evidence.
 
-WireMend detects third-party API breakages, traces them to affected source code, generates conservative migrations, validates them, and prepares reviewable GitHub pull requests.
+WireMend detects third-party API breakages, traces them to affected source code,
+generates conservative migrations, validates them through tests and replay, and
+prepares reviewable GitHub pull requests.
 
 Most API migration tooling starts from a changed specification or changelog. WireMend can also start from the failure itself.
+
+Flagship runtime proof:
+
+```text
+OpenAPI hash before: 7f6b04f3
+OpenAPI hash after:  7f6b04f3
+
+Contract changed: NO
+
+Application before provider behavior change:
+200
+
+Application after provider behavior change:
+400
+
+WireMend:
+CONTRACT_MISMATCH
+
+Source:
+examples/runtime_demo/client_app.py:26
+
+Patch:
+- temperature=0.3
+
+Replay:
+400 -> 200
+
+Observed failure removed:
+YES
+```
 
 ```text
                   WireMend
@@ -26,7 +58,7 @@ Most API migration tooling starts from a changed specification or changelog. Wir
                       |
           Temporary workspace
                       |
-             Tests + Replay
+              Tests + Replay
                       |
                 GitHub PR
 ```
@@ -68,7 +100,7 @@ GitHub PR
 WireMend is currently focused on:
 
 ```text
-API diff + impact analysis + runtime capture + conservative migration planning + remote watch + PR publishing
+API diff + impact analysis + runtime capture + conservative migration planning + remote watch + idempotent PR publishing
 ```
 
 WireMend does not perform hosted monitoring, automatic merging, or fully autonomous API maintenance. Remote watch runs locally or in your own CI.
@@ -160,6 +192,45 @@ WireMend never runs `git add .` or `git add -A`. It stages only files that WireM
 
 If `--pr-dry-run` is supplied, WireMend shows the planned branch, commit, PR title/body, and file list without creating a branch, committing, pushing, or calling GitHub.
 
+Before publishing, WireMend queries GitHub for the deterministic branch derived from the migration fingerprint. Remote GitHub state is treated as authoritative, which keeps scheduled CI runs idempotent even from fresh checkouts:
+
+- an open matching PR returns `already_reported`
+- a pushed WireMend branch with no PR is recovered with `pr_recovered`
+- a closed matching PR returns `previous_report_closed` and is not recreated
+- a merged matching PR returns `previous_report_merged` and is not duplicated
+- multiple matching PRs return `publication_conflict`
+- unknown GitHub state returns `remote_state_unknown` and blocks publication
+
+Generated PR bodies include a small metadata marker such as:
+
+```html
+<!-- wiremend
+api=payments
+fingerprint=d41a31fe
+trigger=contract
+-->
+```
+
+The marker contains no credentials, prompts, raw runtime payloads, or tokens.
+
+Recover a PR when a WireMend branch was pushed but PR creation failed:
+
+```bash
+wiremend retry-pr --api payments --fingerprint d41a31fe
+```
+
+Runtime equivalent:
+
+```bash
+wiremend retry-pr --runtime-provider demo-api --fingerprint 8e34a921
+```
+
+Preview recovery without mutation:
+
+```bash
+wiremend retry-pr --api payments --fingerprint d41a31fe --dry-run
+```
+
 ## Remote OpenAPI Watch
 
 WireMend can monitor remote OpenAPI specs through a checked-in `wiremend.yaml` file:
@@ -224,8 +295,9 @@ Watch behavior:
 - Non-breaking changes update the local snapshot when not in dry-run mode.
 - Breaking changes run impact scanning and migration planning.
 - If `pull_request.enabled` is true and validation passes, WireMend creates a branch named `wiremend/<api>-<fingerprint>`.
+- Before planning in scheduled PR mode, WireMend checks GitHub for matching remote PRs and remote branches.
 - The migration PR includes both source edits and the updated snapshot, so merging the PR advances the baseline.
-- If the same local report branch already exists, WireMend reports `already_reported` instead of creating duplicate work.
+- If the same fingerprint was already reported remotely, WireMend reports `already_reported` instead of creating duplicate work.
 
 Remote fetch safety:
 
@@ -259,6 +331,19 @@ Capture modes:
 
 WireMend never offers a raw/unredacted capture mode. Runtime events are append-only JSON Lines at `.wiremend/runtime/events.jsonl`.
 
+Runtime security properties:
+
+- Runtime capture is opt-in.
+- Structure mode is the default.
+- Credentials are redacted before persistence.
+- Authorization, Cookie, and API-key headers are removed.
+- Nested secret-like JSON fields are redacted.
+- Binary bodies are not stored raw.
+- Replay does not reuse captured credentials.
+- Replay defaults to localhost.
+- Remote replay requires explicit allowlisting.
+- Agent context receives sanitized evidence only.
+
 Inspect captured evidence:
 
 ```bash
@@ -282,6 +367,16 @@ wiremend runtime migrate \
 The first deterministic runtime rule is intentionally narrow: if a 400 response explicitly names an unsupported parameter and the mapped Python call has that exact keyword argument, WireMend may propose removing only that keyword. Vague errors remain `NEEDS_REVIEW`.
 
 Replay results use precise language. `Observed failure reproduced and removed.` means the local replay changed from the captured failure to a 2xx response with the observed error gone; it does not prove complete semantic correctness.
+
+Limitations:
+
+- Python-first runtime instrumentation.
+- Narrow deterministic runtime autofix rules.
+- No hosted collector.
+- No production-wide observability backend.
+- No automatic production replay.
+- No auto-merge.
+- Runtime replay proves removal of the observed failure, not full semantic correctness.
 
 ## Installation
 
@@ -452,8 +547,8 @@ For `migrate`:
 
 For `watch`:
 
-- `0`: baseline created, no change, non-breaking change, migration proposed, PR created, or duplicate already reported
-- `1`: fetched API changes require review or validation failed
+- `0`: baseline created, no change, non-breaking change, migration proposed, PR created, PR recovered, or duplicate already reported
+- `1`: fetched API changes require review, validation failed, remote publication conflicted, remote state was unknown, or a previous report was closed/merged
 - `2`: execution or input error
 
 For `runtime migrate`:
@@ -501,12 +596,12 @@ Warnings: 0
 - `wiremend.agent.validator`: validates exact edits in a temporary workspace.
 - `wiremend.agent.providers`: isolates optional provider transports.
 - `wiremend.git`: validates Git state, creates branches, stages owned files, commits, and pushes.
-- `wiremend.github`: authenticates with `GITHUB_TOKEN` and creates GitHub pull requests.
+- `wiremend.github`: authenticates with `GITHUB_TOKEN`, checks remote PR/branch state, creates GitHub pull requests, and recovers missing PRs.
 - `wiremend.monitoring.config`: loads strict `wiremend.yaml` watch configuration.
 - `wiremend.monitoring.fetcher`: fetches HTTPS OpenAPI specs with SSRF-oriented URL checks.
 - `wiremend.monitoring.fingerprint`: computes canonical spec hashes and change fingerprints.
 - `wiremend.monitoring.snapshot`: reads and writes canonical checked-in snapshots.
-- `wiremend.monitoring.watcher`: orchestrates fetch, diff, migration planning, duplicate detection, and PR publication.
+- `wiremend.monitoring.watcher`: orchestrates fetch, diff, remote publication idempotency, migration planning, and PR publication.
 - `wiremend.runtime.capture`: explicitly instruments `requests` and `httpx` inside a context manager.
 - `wiremend.runtime.redaction`: redacts credentials and applies structure/sanitized capture modes.
 - `wiremend.runtime.recorder`: appends and loads runtime JSONL evidence.

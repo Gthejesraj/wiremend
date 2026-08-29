@@ -62,13 +62,45 @@ SECRET_STRINGS = (
 
 
 class FakeGitHubClient:
+    def __init__(
+        self,
+        *,
+        pull_requests: tuple[PullRequestResult, ...] = (),
+        remote_branches: tuple[str, ...] = (),
+    ) -> None:
+        self.pull_requests = pull_requests
+        self.remote_branches = set(remote_branches)
+        self.calls: list[PullRequestRequest] = []
+
     def create_pull_request(self, request: PullRequestRequest) -> PullRequestResult:
+        self.calls.append(request)
         return PullRequestResult(
             number=99,
             url=f"https://github.com/{request.owner}/{request.repo}/pull/99",
             title=request.title,
             draft=request.draft,
+            state="open",
+            head=request.head,
+            base=request.base,
         )
+
+    def find_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        head_branch: str,
+        state: str | None = None,
+    ) -> list[PullRequestResult]:
+        del owner, repo
+        return [
+            pr
+            for pr in self.pull_requests
+            if pr.head in {None, head_branch} and (state in {None, "all"} or pr.state == state)
+        ]
+
+    def remote_branch_exists(self, owner: str, repo: str, branch: str) -> bool:
+        del owner, repo
+        return branch in self.remote_branches
 
 
 class RefusingProvider:
@@ -638,6 +670,69 @@ def test_validated_runtime_migration_can_feed_fake_github_publisher(tmp_path: Pa
 
     assert publication.status is PublicationStatus.DRY_RUN
     assert publication.branch.startswith("wiremend/runtime-demo-api-")
+
+
+def test_runtime_triggered_remote_open_pr_is_deduplicated(tmp_path: Path) -> None:
+    repo, line = _runtime_repo(tmp_path, git=True)
+    source = SourceLocation(file_path="app.py", line=line)
+    candidate, evidence = _candidate_and_evidence(source=source)
+    result = plan_runtime_migration(repo, candidate, evidence)
+    branch = f"wiremend/runtime-demo-api-{candidate.fingerprint}"
+    client = FakeGitHubClient(
+        pull_requests=(
+            PullRequestResult(
+                number=100,
+                url="https://github.com/acme/widgets/pull/100",
+                title="WireMend runtime",
+                draft=False,
+                state="open",
+                head=branch,
+                base="main",
+            ),
+        )
+    )
+
+    publication = publish_migration_pr(
+        repo,
+        result.migration,
+        client,
+        approve_agent=False,
+        branch_name=branch,
+        fingerprint=candidate.fingerprint,
+        metadata_provider=evidence.provider,
+        trigger="runtime",
+    )
+
+    assert publication.status is PublicationStatus.ALREADY_REPORTED
+    assert publication.pull_request is not None
+    assert publication.pull_request.number == 100
+    assert client.calls == []
+
+
+def test_runtime_pr_metadata_contains_provider_fingerprint_and_trigger(
+    tmp_path: Path,
+) -> None:
+    repo, line = _runtime_repo(tmp_path, git=True)
+    source = SourceLocation(file_path="app.py", line=line)
+    candidate, evidence = _candidate_and_evidence(source=source)
+    result = plan_runtime_migration(repo, candidate, evidence)
+
+    publication = publish_migration_pr(
+        repo,
+        result.migration,
+        FakeGitHubClient(),
+        approve_agent=False,
+        branch_name=f"wiremend/runtime-demo-api-{candidate.fingerprint}",
+        dry_run=True,
+        fingerprint=candidate.fingerprint,
+        metadata_provider=evidence.provider,
+        trigger="runtime",
+    )
+
+    assert f"fingerprint={candidate.fingerprint}" in publication.body
+    assert "provider=demo-api" in publication.body
+    assert "trigger=runtime" in publication.body
+    assert "Bearer " not in publication.body
 
 
 def test_persisted_runtime_outputs_do_not_contain_named_secrets(tmp_path: Path) -> None:

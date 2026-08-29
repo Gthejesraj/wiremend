@@ -12,11 +12,16 @@ from wiremend.github.auth import github_token_from_env
 from wiremend.github.client import GitHubClient
 from wiremend.github.client_http import TokenGitHubClient
 from wiremend.github.models import PullRequestRequest, PullRequestResult
-from wiremend.github.publisher import publish_migration_pr
+from wiremend.github.publisher import (
+    build_recovery_pr_body,
+    inspect_remote_publication,
+    publish_migration_pr,
+    retry_publication_pr,
+)
 from wiremend.impact.scanner import scan_repository
 from wiremend.migration.planner import plan_migrations
 from wiremend.migration.workspace import run_validation
-from wiremend.models import ChangeSeverity, MigrationResult
+from wiremend.models import ChangeSeverity, MigrationResult, PublicationResult, PublicationStatus
 from wiremend.monitoring.config import ApiMonitorConfig, WireMendConfig
 from wiremend.monitoring.fetcher import HttpSpecFetcher, SpecFetcher
 from wiremend.monitoring.fingerprint import canonical_spec_hash, change_fingerprint
@@ -151,6 +156,45 @@ def watch_api(
             message="API changed without detected breaking changes.",
         )
 
+    branch = f"wiremend/{api_name}-{fingerprint}"
+    if config.pull_request.enabled and _branch_already_exists(repo_path, branch):
+        return WatchApiResult(
+            name=api_name,
+            status=WatchStatus.ALREADY_REPORTED,
+            spec_url=config.spec_url,
+            snapshot=str(snapshot_path),
+            previous_hash=previous_hash,
+            current_hash=current_hash,
+            fingerprint=fingerprint,
+            breaking_changes=breaking,
+            non_breaking_changes=non_breaking,
+            message=f"Existing WireMend migration branch: {branch}",
+        )
+    if config.pull_request.enabled and not dry_run:
+        remote_client = github_client or TokenGitHubClient(github_token_from_env())
+        remote_publication = _remote_publication_before_planning(
+            repo_path,
+            remote_client,
+            branch=branch,
+            api_name=api_name,
+            fingerprint=fingerprint,
+            draft=config.pull_request.draft,
+        )
+        if remote_publication.status is not PublicationStatus.NOT_PUBLISHED:
+            return WatchApiResult(
+                name=api_name,
+                status=_watch_status_for_publication(remote_publication.status),
+                spec_url=config.spec_url,
+                snapshot=str(snapshot_path),
+                previous_hash=previous_hash,
+                current_hash=current_hash,
+                fingerprint=fingerprint,
+                breaking_changes=breaking,
+                non_breaking_changes=non_breaking,
+                publication=remote_publication,
+                message=remote_publication.message,
+            )
+
     migration = _plan_migration(
         repo_path,
         repo_path / snapshot_path,
@@ -159,44 +203,38 @@ def watch_api(
         agent_provider=agent_provider,
     )
     status = _migration_status(migration)
-    publication = None
+    publication: PublicationResult | None = None
 
     if config.pull_request.enabled and status not in {
         WatchStatus.NEEDS_REVIEW,
         WatchStatus.VALIDATION_FAILED,
     }:
-        branch = f"wiremend/{api_name}-{fingerprint}"
-        if _branch_already_exists(repo_path, branch):
-            return WatchApiResult(
-                name=api_name,
-                status=WatchStatus.ALREADY_REPORTED,
-                spec_url=config.spec_url,
-                snapshot=str(snapshot_path),
-                previous_hash=previous_hash,
-                current_hash=current_hash,
-                fingerprint=fingerprint,
-                breaking_changes=breaking,
-                non_breaking_changes=non_breaking,
-                migration=migration,
-                message=f"Existing WireMend migration branch: {branch}",
-            )
-        client = github_client
-        if client is None and not dry_run:
-            client = TokenGitHubClient(github_token_from_env())
-        if client is None:
-            client = _DryRunGitHubClient()
+        publish_client: GitHubClient
+        if github_client is not None:
+            publish_client = github_client
+        elif dry_run:
+            publish_client = _DryRunGitHubClient()
+        else:
+            publish_client = TokenGitHubClient(github_token_from_env())
         publication = publish_migration_pr(
             repo_path,
             migration,
-            client,
+            publish_client,
             approve_agent=config.agent.enabled,
             branch_name=branch,
             draft=config.pull_request.draft,
             dry_run=dry_run,
             extra_edits=(snapshot_update_edit(repo_path, snapshot_path, fetched.content),),
             extra_files=(str(snapshot_path),),
+            fingerprint=fingerprint,
+            metadata_api=api_name,
+            trigger="contract",
         )
-        status = WatchStatus.PR_CREATED if not dry_run else WatchStatus.MIGRATION_PROPOSED
+        status = (
+            _watch_status_for_publication(publication.status)
+            if not dry_run
+            else WatchStatus.MIGRATION_PROPOSED
+        )
 
     return WatchApiResult(
         name=api_name,
@@ -268,6 +306,68 @@ def _migration_status(migration: MigrationResult) -> WatchStatus:
     return WatchStatus.MIGRATION_PROPOSED
 
 
+def _remote_publication_before_planning(
+    repo_path: Path,
+    client: GitHubClient,
+    *,
+    branch: str,
+    api_name: str,
+    fingerprint: str,
+    draft: bool,
+) -> PublicationResult:
+    repo = GitRepository(repo_path)
+    repo.validate_repository()
+    remote = repo.remote()
+    base_branch = repo.current_branch()
+    title = f"WireMend: recover {api_name} migration {fingerprint}"
+    body = build_recovery_pr_body(
+        fingerprint=fingerprint,
+        trigger="contract",
+        api=api_name,
+    )
+    publication = inspect_remote_publication(
+        client,
+        remote,
+        branch,
+        base_branch=base_branch,
+        title=title,
+        body=body,
+        files=(),
+        fingerprint=fingerprint,
+    )
+    if publication.status is PublicationStatus.REMOTE_BRANCH_ONLY:
+        return retry_publication_pr(
+            repo_path,
+            client,
+            branch=branch,
+            fingerprint=fingerprint,
+            title=title,
+            body=body,
+            draft=draft,
+        )
+    return publication
+
+
+def _watch_status_for_publication(status: PublicationStatus) -> WatchStatus:
+    if status is PublicationStatus.ALREADY_REPORTED:
+        return WatchStatus.ALREADY_REPORTED
+    if status is PublicationStatus.PR_RECOVERED:
+        return WatchStatus.PR_RECOVERED
+    if status is PublicationStatus.PREVIOUS_REPORT_CLOSED:
+        return WatchStatus.PREVIOUS_REPORT_CLOSED
+    if status is PublicationStatus.PREVIOUS_REPORT_MERGED:
+        return WatchStatus.PREVIOUS_REPORT_MERGED
+    if status is PublicationStatus.PUBLICATION_CONFLICT:
+        return WatchStatus.PUBLICATION_CONFLICT
+    if status is PublicationStatus.REMOTE_STATE_UNKNOWN:
+        return WatchStatus.REMOTE_STATE_UNKNOWN
+    if status is PublicationStatus.PUBLICATION_FAILED:
+        return WatchStatus.PUBLICATION_FAILED
+    if status is PublicationStatus.CREATED:
+        return WatchStatus.PR_CREATED
+    return WatchStatus.MIGRATION_PROPOSED
+
+
 def _branch_already_exists(repo_path: Path, branch: str) -> bool:
     try:
         repo = GitRepository(repo_path)
@@ -281,6 +381,20 @@ class _DryRunGitHubClient:
     def create_pull_request(self, request: PullRequestRequest) -> PullRequestResult:
         del request
         raise RuntimeError("Dry-run GitHub client must not be called.")
+
+    def find_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        head_branch: str,
+        state: str | None = None,
+    ) -> list[PullRequestResult]:
+        del owner, repo, head_branch, state
+        return []
+
+    def remote_branch_exists(self, owner: str, repo: str, branch: str) -> bool:
+        del owner, repo, branch
+        return False
 
 
 class _temporary_spec_file:

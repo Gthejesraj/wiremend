@@ -26,3 +26,4 @@ build/
 .wiremend/runtime/*.jsonl
 .wiremend/runtime/*.log
 .wiremend/runtime/cassettes/
+.wiremend/runtime/demo_workspace/
