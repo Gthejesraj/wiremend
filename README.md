@@ -352,6 +352,12 @@ Inspect captured evidence:
 wiremend runtime inspect --events .wiremend/runtime/events.jsonl
 ```
 
+Inspect an OpenTelemetry file without persisting events:
+
+```bash
+wiremend runtime inspect --otel examples/otel_demo/traces.json
+```
+
 Replay a safe cassette only against local or explicitly allowlisted hosts:
 
 ```bash
@@ -365,6 +371,74 @@ wiremend runtime migrate \
   --events .wiremend/runtime/events.jsonl \
   --repo .
 ```
+
+## OpenTelemetry Ingestion
+
+WireMend does not require applications to use its native HTTP capture. Existing
+OpenTelemetry HTTP client spans can be imported and normalized into the same
+runtime evidence pipeline.
+
+```text
+Native capture --------+
+                       |
+OpenTelemetry spans ---+--> RuntimeEvidence
+                       |
+Future evidence sources+
+                             |
+                       classification
+                             |
+                       source mapping
+                             |
+                       migration
+                             |
+                       tests / replay
+                             |
+                          PR
+```
+
+Import an offline OTLP JSON file:
+
+```bash
+wiremend runtime import-otel \
+  --input examples/otel_demo/traces.json \
+  --output .wiremend/runtime/events.jsonl
+```
+
+Inspect an OTel file without writing events:
+
+```bash
+wiremend runtime inspect --otel examples/otel_demo/traces.json
+```
+
+Example output:
+
+```text
+WireMend OpenTelemetry Import
+
+Spans read: 12
+HTTP client spans: 12
+Imported evidence: 12
+Runtime failures: 8
+
+Runtime drift candidate:
+
+POST /v1/messages
+HTTP 400
+
+Classification:
+CONTRACT_MISMATCH
+
+Historical successes:
+4
+
+Source:
+examples/runtime_demo/client_app.py:26
+```
+
+OTel traces often do not contain complete request bodies. WireMend can still
+diagnose and plan a migration when the error and source evidence are sufficient,
+but replay may be unavailable from trace evidence. WireMend reports that
+capability explicitly instead of fabricating request data.
 
 The first deterministic runtime rule is intentionally narrow: if a 400 response explicitly names an unsupported parameter and the mapped Python call has that exact keyword argument, WireMend may propose removing only that keyword. Vague errors remain `NEEDS_REVIEW`.
 

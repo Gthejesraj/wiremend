@@ -34,3 +34,16 @@ def load_events(path: Path) -> tuple[RuntimeEvidence, ...]:
             except ValueError as exc:
                 raise ValueError(f"Invalid runtime event on line {line_number}: {exc}") from exc
     return tuple(events)
+
+
+def append_new_events(path: Path, events: tuple[RuntimeEvidence, ...]) -> int:
+    existing_ids = {event.id for event in load_events(path)} if path.exists() else set()
+    recorder = RuntimeRecorder(path)
+    imported = 0
+    for event in events:
+        if event.id in existing_ids:
+            continue
+        recorder.append(event)
+        existing_ids.add(event.id)
+        imported += 1
+    return imported

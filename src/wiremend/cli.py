@@ -49,6 +49,8 @@ from wiremend.reporting.console import render_console
 from wiremend.reporting.json_reporter import render_json
 from wiremend.reporting.migration import render_migration_console, render_migration_json
 from wiremend.reporting.runtime import (
+    render_otel_import_console,
+    render_otel_import_json,
     render_runtime_inspect_console,
     render_runtime_inspect_json,
     render_runtime_migration_console,
@@ -58,6 +60,7 @@ from wiremend.reporting.watch import render_watch_console, render_watch_json
 from wiremend.runtime.cassette import read_cassette
 from wiremend.runtime.clustering import cluster_failures
 from wiremend.runtime.models import RuntimeInspectResult, RuntimeMigrationResult
+from wiremend.runtime.otel import OpenTelemetryFileEvidenceSource, import_otel_file
 from wiremend.runtime.planner import plan_runtime_migration
 from wiremend.runtime.recorder import load_events
 from wiremend.runtime.replay import replay_cassette
@@ -335,6 +338,10 @@ def runtime_inspect(
         Path,
         typer.Option("--events", readable=True, help="Runtime JSONL events file"),
     ] = Path(".wiremend/runtime/events.jsonl"),
+    otel: Annotated[
+        Path | None,
+        typer.Option("--otel", readable=True, help="Inspect an OpenTelemetry span file"),
+    ] = None,
     output_format: Annotated[
         str,
         typer.Option("--format", help="Output format: text or json"),
@@ -342,7 +349,11 @@ def runtime_inspect(
 ) -> None:
     """Inspect captured runtime HTTP failures."""
     try:
-        result = run_runtime_inspect(events)
+        result = (
+            run_runtime_inspect_otel(otel, repo=Path.cwd())
+            if otel is not None
+            else run_runtime_inspect(events)
+        )
     except ValueError as exc:
         typer.echo(f"WireMend error: {exc}", err=True)
         raise typer.Exit(2) from exc
@@ -350,6 +361,49 @@ def runtime_inspect(
         typer.echo(render_runtime_inspect_json(result), nl=False)
     elif output_format == "text":
         typer.echo(render_runtime_inspect_console(result), nl=False)
+    else:
+        typer.echo(f"WireMend error: unsupported output format: {output_format}", err=True)
+        raise typer.Exit(2)
+
+
+@runtime_app.command("import-otel")
+def runtime_import_otel(
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", exists=True, readable=True, help="OTLP JSON or JSONL span file"),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="Runtime JSONL output path"),
+    ] = Path(".wiremend/runtime/events.jsonl"),
+    repo: Annotated[
+        Path,
+        typer.Option("--repo", exists=True, file_okay=False, readable=True),
+    ] = Path("."),
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Analyze spans without writing events"),
+    ] = False,
+    output_format: Annotated[
+        str,
+        typer.Option("--format", help="Output format: text or json"),
+    ] = "text",
+) -> None:
+    """Import OpenTelemetry HTTP client spans as runtime evidence."""
+    try:
+        result = import_otel_file(
+            input_path,
+            output_path=output,
+            repo_path=repo,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        typer.echo(f"WireMend error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    if output_format == "json":
+        typer.echo(render_otel_import_json(result), nl=False)
+    elif output_format == "text":
+        typer.echo(render_otel_import_console(result), nl=False)
     else:
         typer.echo(f"WireMend error: unsupported output format: {output_format}", err=True)
         raise typer.Exit(2)
@@ -614,6 +668,11 @@ def run_retry_pr(
 def run_runtime_inspect(events: Path) -> RuntimeInspectResult:
     loaded = load_events(events)
     return RuntimeInspectResult(events=loaded, clusters=cluster_failures(loaded))
+
+
+def run_runtime_inspect_otel(input_path: Path, *, repo: Path) -> RuntimeInspectResult:
+    events = tuple(OpenTelemetryFileEvidenceSource(input_path, repo_path=repo).iter_events())
+    return RuntimeInspectResult(events=events, clusters=cluster_failures(events))
 
 
 def run_runtime_migrate(

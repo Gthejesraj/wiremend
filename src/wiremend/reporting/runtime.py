@@ -4,7 +4,7 @@ import json
 
 from wiremend.models import MigrationResult
 from wiremend.reporting.migration import render_migration_console
-from wiremend.runtime.models import RuntimeInspectResult, RuntimeMigrationResult
+from wiremend.runtime.models import OTelImportResult, RuntimeInspectResult, RuntimeMigrationResult
 
 
 def render_runtime_inspect_console(result: RuntimeInspectResult) -> str:
@@ -99,4 +99,58 @@ def render_runtime_migration_console(result: RuntimeMigrationResult) -> str:
 
 
 def render_runtime_migration_json(result: RuntimeMigrationResult) -> str:
+    return json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+
+
+def render_otel_import_console(result: OTelImportResult) -> str:
+    lines = [
+        "WireMend OpenTelemetry Import",
+        "",
+        f"Spans read: {result.spans_seen}",
+        f"HTTP client spans: {result.http_client_spans}",
+        f"Imported evidence: {result.events_imported}",
+        f"Duplicates skipped: {result.duplicates_skipped}",
+        f"Runtime failures: {result.failures}",
+    ]
+    if result.dry_run:
+        lines.append("Dry run: no events persisted.")
+    if result.output is not None:
+        lines.append(f"Output: {result.output}")
+    if result.clusters:
+        lines.append("")
+    for cluster in result.clusters:
+        lines.extend(
+            [
+                "Runtime drift candidate:",
+                "",
+                f"{cluster.method} {cluster.path}",
+                f"HTTP {cluster.status}",
+                "",
+                "Classification:",
+                cluster.classification.value,
+                "",
+                "Error:",
+                cluster.error_signature,
+                "",
+                "Historical successes:",
+                str(cluster.historical_successes),
+            ]
+        )
+        if cluster.source_location is not None:
+            lines.extend(
+                [
+                    "",
+                    "Source:",
+                    f"{cluster.source_location.file_path}:{cluster.source_location.line}",
+                ]
+            )
+        lines.append("")
+    if result.warnings:
+        lines.extend(["Warnings:", *[f"- {warning}" for warning in result.warnings]])
+    if result.errors:
+        lines.extend(["Errors:", *[f"- {error}" for error in result.errors]])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_otel_import_json(result: OTelImportResult) -> str:
     return json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"

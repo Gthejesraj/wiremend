@@ -27,6 +27,20 @@ class RuntimeReplayConfig(BaseModel):
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
 
 
+class OpenTelemetryEvidenceSourceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+
+
+class RuntimeEvidenceSourcesConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    opentelemetry: OpenTelemetryEvidenceSourceConfig = Field(
+        default_factory=OpenTelemetryEvidenceSourceConfig
+    )
+
+
 class RuntimeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -34,6 +48,9 @@ class RuntimeConfig(BaseModel):
     events: Path = Path(".wiremend/runtime/events.jsonl")
     capture_mode: str = "structure"
     replay: RuntimeReplayConfig = Field(default_factory=RuntimeReplayConfig)
+    evidence_sources: RuntimeEvidenceSourcesConfig = Field(
+        default_factory=RuntimeEvidenceSourcesConfig
+    )
 
 
 class ApiMonitorConfig(BaseModel):
@@ -91,6 +108,9 @@ runtime:
   enabled: true
   events: .wiremend/runtime/events.jsonl
   capture_mode: structure
+  evidence_sources:
+    opentelemetry:
+      enabled: false
   replay:
     allowed_hosts:
       - localhost

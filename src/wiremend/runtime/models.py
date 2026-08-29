@@ -15,6 +15,17 @@ class CaptureMode(StrEnum):
     SANITIZED = "sanitized"
 
 
+class EvidenceSourceType(StrEnum):
+    WIREMEND_CAPTURE = "wiremend_capture"
+    OPENTELEMETRY = "opentelemetry"
+
+
+class ReplayCapability(StrEnum):
+    AVAILABLE = "available"
+    UNAVAILABLE_INSUFFICIENT_EVIDENCE = "unavailable_insufficient_evidence"
+    BLOCKED_UNSAFE = "blocked_unsafe"
+
+
 class FailureClassification(StrEnum):
     AUTHENTICATION = "AUTHENTICATION"
     PERMISSION = "PERMISSION"
@@ -67,6 +78,12 @@ class RuntimeEvidence(BaseModel):
     timestamp: datetime
     source_location: SourceLocation | None = None
     capture_mode: CaptureMode
+    source_type: EvidenceSourceType = EvidenceSourceType.WIREMEND_CAPTURE
+    trace_id: str | None = None
+    span_id: str | None = None
+    service_name: str | None = None
+    instrumentation_scope: str | None = None
+    replay_capability: ReplayCapability = ReplayCapability.AVAILABLE
 
 
 class RuntimeDriftCandidate(BaseModel):
@@ -169,3 +186,34 @@ class RuntimeMigrationResult(BaseModel):
     before_replay: ReplayResult | None = None
     after_replay: ReplayResult | None = None
     comparison: BehaviorComparison | None = None
+
+
+class OTelImportCluster(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    method: str
+    path: str
+    status: int
+    classification: FailureClassification
+    error_signature: str
+    count: int
+    historical_successes: int
+    source_location: SourceLocation | None = None
+
+
+class OTelImportResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    source: EvidenceSourceType = EvidenceSourceType.OPENTELEMETRY
+    input: str
+    output: str | None = None
+    dry_run: bool = False
+    spans_seen: int
+    http_client_spans: int
+    events_imported: int
+    duplicates_skipped: int = 0
+    spans_skipped: int = 0
+    failures: int = 0
+    clusters: tuple[OTelImportCluster, ...] = ()
+    warnings: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()

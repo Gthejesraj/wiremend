@@ -48,3 +48,24 @@ reviewable GitHub pull requests.
 - flagship runtime demo
 - secret scan
 - stale legacy branding scan
+
+## V7 Development Note
+
+After the v0.1.0 launch-prep checkpoint, WireMend added offline OpenTelemetry
+runtime evidence ingestion as an import layer. OTel spans normalize into the
+same `RuntimeEvidence` pipeline used by native `capture_http()` evidence.
+
+V7 adds:
+
+- OTLP JSON and JSON Lines span import.
+- HTTP client span filtering.
+- semantic-convention aliases for old and new HTTP attributes.
+- trace/span provenance on runtime evidence.
+- source mapping from safe OTel code attributes.
+- sanitized URL query handling and attribute allowlisting.
+- duplicate import prevention by trace/span ID or deterministic fallback ID.
+- explicit replay capability reporting when trace data lacks request bodies.
+- `wiremend runtime import-otel`.
+
+It does not add an OTLP receiver, hosted collector, dashboard, database, or
+observability backend.
