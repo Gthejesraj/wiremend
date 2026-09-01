@@ -3,29 +3,6 @@
 Purpose: show that WireMend can repair an API integration from runtime evidence
 when the provider OpenAPI contract has not changed.
 
-## Recommended YC / Launch Demo
-
-For a polished screen-recording version, run the one-command local demo:
-
-```bash
-./scripts/demo.sh --recording
-```
-
-For instant verification with no presentation pauses:
-
-```bash
-./scripts/demo.sh --fast
-```
-
-For optional narration prompts while practicing:
-
-```bash
-./scripts/demo.sh --recording --voiceover-cues
-```
-
-The demo uses only localhost servers. It does not call OpenAI, GitHub, external
-APIs, or an LLM, and it requires no credentials.
-
 ## 0-5s: Show the Contract Did Not Change
 
 ```bash

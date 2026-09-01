@@ -30,24 +30,18 @@ WireMend helps answer the questions developers ask in that moment:
 - Did the observed failure actually go away?
 - Can this become a reviewable PR?
 
-## One-Command Demo
+## Runtime Demo
 
-Run the polished local demo:
+WireMend includes a local runtime demo under `examples/runtime_demo/`. It uses
+only localhost and requires no API keys.
 
-```bash
-./scripts/demo.sh --recording
-```
-
-Fast mode for verification:
+Run the complete proof:
 
 ```bash
-./scripts/demo.sh --fast
+python examples/runtime_demo/run_demo.py
 ```
 
-The demo uses only localhost. It makes no OpenAI, GitHub, external API, or LLM
-calls and requires no credentials.
-
-Demo proof:
+Expected result:
 
 ```text
 OpenAPI hash before: 7f6b04f3
@@ -76,9 +70,6 @@ Replay:
 Observed failure reproduced and removed:
 YES
 ```
-
-Voiceover notes for a screen recording are in
-[`docs/yc-demo-voiceover.md`](docs/yc-demo-voiceover.md).
 
 ## Install
 
@@ -369,11 +360,10 @@ ruff check .
 mypy
 ```
 
-Run the launch demo:
+Run the runtime demo:
 
 ```bash
-./scripts/demo.sh --fast
-./scripts/demo.sh --recording
+python examples/runtime_demo/run_demo.py
 ```
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution rules and testing
