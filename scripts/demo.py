@@ -18,7 +18,11 @@ try:
     from wiremend.migration.workspace import validate_proposals_in_workspace
     from wiremend.models import MigrationProposal, SourceEdit
     from wiremend.monitoring.fingerprint import canonical_spec_hash
-    from wiremend.runtime.cassette import cassette_from_evidence, cassette_without_parameter
+    from wiremend.runtime.cassette import (
+        cassette_from_evidence,
+        cassette_without_parameter,
+        write_cassette,
+    )
     from wiremend.runtime.classifier import classify_evidence
     from wiremend.runtime.comparison import compare_behavior
     from wiremend.runtime.planner import plan_runtime_migration
@@ -45,15 +49,15 @@ IGNORED_COPY_PATTERNS = (
     "__pycache__",
 )
 RECORDING_PAUSES = {
-    "intro": 3.5,
-    "contract": 7.5,
-    "before": 5.0,
+    "intro": 4.0,
+    "contract": 8.0,
+    "before": 6.0,
     "provider": 9.0,
     "diagnosis": 8.0,
-    "repair": 7.0,
-    "validation": 6.0,
+    "repair": 8.0,
+    "validation": 7.0,
     "replay": 9.0,
-    "final": 5.0,
+    "final": 6.0,
 }
 
 
@@ -80,19 +84,16 @@ def main() -> None:
     presenter = Presenter(mode=mode, voiceover_cues=args.voiceover_cues)
     repo = Path(__file__).resolve().parents[1]
 
-    if mode == "recording" and sys.stdout.isatty():
-        print("\033[2J\033[H", end="")
-
     with tempfile.TemporaryDirectory(prefix="wiremend-demo-") as tmp_dir:
         workspace = (Path(tmp_dir) / "wiremend").resolve()
         shutil.copytree(repo, workspace, ignore=shutil.ignore_patterns(*IGNORED_COPY_PATTERNS))
         demo = workspace / "examples" / "runtime_demo"
         events = demo / ".wiremend" / "runtime" / "events.jsonl"
+        events_arg = "examples/runtime_demo/.wiremend/runtime/events.jsonl"
         port = _free_port()
         base_url = f"http://127.0.0.1:{port}"
 
-        presenter.screen("WIREMEND")
-        presenter.big("WIREMEND")
+        presenter.intro()
         presenter.line("Repair API integrations")
         presenter.line("from contracts and runtime evidence.")
         presenter.blank()
@@ -116,13 +117,14 @@ def main() -> None:
             f"expected hash after {EXPECTED_HASH}, got {hash_after}",
         )
 
-        presenter.screen("1. API CONTRACT")
-        presenter.line(f"OpenAPI hash before: {presenter.strong(hash_before)}")
-        presenter.line(f"OpenAPI hash after:  {presenter.strong(hash_after)}")
+        presenter.section("1. VERIFYING THE API CONTRACT")
+        presenter.command("python - <<'PY'  # compute canonical OpenAPI hash")
+        presenter.line(f"OpenAPI hash before: {hash_before}")
+        presenter.line(f"OpenAPI hash after:  {hash_after}")
         presenter.blank()
         presenter.line(f"{hash_before} == {hash_after}")
         presenter.blank()
-        presenter.line(presenter.success("CONTRACT CHANGED: NO"))
+        presenter.line("CONTRACT CHANGED: NO")
         presenter.cue(
             "The API provider changed behavior, but the published contract stayed the same."
         )
@@ -131,12 +133,13 @@ def main() -> None:
         old_status = _run_client(demo, base_url, events, port, mode="old")
         _expect(old_status == 200, f"expected old provider HTTP 200, got HTTP {old_status}")
 
-        presenter.screen("2. BEFORE PROVIDER BEHAVIOR CHANGE")
+        presenter.section("2. BEFORE THE PROVIDER CHANGE")
+        presenter.command("python examples/runtime_demo/client_app.py --base-url http://127.0.0.1:<port>")
         presenter.line("POST /v1/messages")
         presenter.blank()
-        presenter.line(presenter.success(f"HTTP {old_status}"))
+        presenter.line(f"HTTP {old_status}")
         presenter.blank()
-        presenter.line(presenter.success("✓ Integration working"))
+        presenter.line("[OK] Integration working")
         presenter.cue("Before the provider change, the exact same application call works.")
         presenter.pause("before")
 
@@ -149,19 +152,19 @@ def main() -> None:
             f"expected unsupported temperature error, got {error_message}",
         )
 
-        presenter.screen("3. PROVIDER BEHAVIOR CHANGES")
-        presenter.line("OpenAPI contract:")
-        presenter.line(presenter.success("UNCHANGED"))
+        presenter.section("3. SAME API, DIFFERENT BEHAVIOR")
+        presenter.line("The OpenAPI contract is still unchanged.")
+        presenter.line("Application code is still unchanged.")
         presenter.blank()
-        presenter.line("Application code:")
-        presenter.line(presenter.success("UNCHANGED"))
-        presenter.blank()
-        presenter.line("Same request:")
+        presenter.command(
+            "python examples/runtime_demo/client_app.py --capture --base-url "
+            "http://127.0.0.1:<port>"
+        )
         presenter.line("POST /v1/messages")
         presenter.blank()
-        presenter.line(presenter.failure(f"HTTP {new_status}"))
+        presenter.line(f"HTTP {new_status}")
         presenter.blank()
-        presenter.line(presenter.failure(error_message))
+        presenter.line(error_message)
         presenter.cue(
             "Now the provider stops accepting temperature, and the app starts failing."
         )
@@ -181,12 +184,20 @@ def main() -> None:
             f"expected suggested parameter {EXPECTED_PARAMETER}",
         )
 
-        presenter.screen("4. WIREMEND DIAGNOSIS")
+        inspect_output = _run_wiremend_cli(
+            workspace,
+            ["runtime", "inspect", "--events", events_arg],
+        )
+        _expect("CONTRACT_MISMATCH" in inspect_output, "wiremend inspect missed classification")
+        _expect(EXPECTED_SOURCE in inspect_output, "wiremend inspect missed source location")
+
+        presenter.section("4. WIREMEND INSPECTS THE FAILURE")
+        presenter.command(f"wiremend runtime inspect --events {events_arg}")
         presenter.line("Classification:")
-        presenter.line(presenter.diagnosis(candidate.classification.value))
+        presenter.line(candidate.classification.value)
         presenter.blank()
         presenter.line("Source:")
-        presenter.line(presenter.diagnosis(source or "unknown"))
+        presenter.line(source or "unknown")
         presenter.blank()
         presenter.line("Evidence:")
         presenter.line("provider rejected explicit parameter `temperature`")
@@ -203,13 +214,23 @@ def main() -> None:
             "expected generated repair to reference temperature=0.3",
         )
 
-        presenter.screen("5. DETERMINISTIC REPAIR")
-        presenter.line("Explicit unsupported parameter detected.")
-        presenter.line("No AI guess required.")
+        migrate_output = _run_wiremend_cli(
+            workspace,
+            ["runtime", "migrate", "--events", events_arg, "--repo", "."],
+        )
+        _expect("RUNTIME EVIDENCE AUTOFIX" in migrate_output, "wiremend migrate missed autofix")
+        _expect("temperature=0.3" in migrate_output, "wiremend migrate missed temperature diff")
+
+        presenter.section("5. WIREMEND PROPOSES A REPAIR")
+        presenter.command(f"wiremend runtime migrate --events {events_arg} --repo .")
+        presenter.line("Proposed deterministic change:")
         presenter.blank()
         presenter.line(_compact_patch(patch).rstrip())
         presenter.blank()
-        presenter.line(presenter.failure("- temperature=0.3"))
+        presenter.line("- temperature=0.3")
+        presenter.blank()
+        presenter.line("Explicit unsupported parameter detected.")
+        presenter.line("No AI guess required.")
         presenter.cue(
             "Because the error names the parameter, WireMend can make a deterministic edit."
         )
@@ -239,17 +260,45 @@ def main() -> None:
         )
         _expect(patched_status == 200, f"expected patched app HTTP 200, got HTTP {patched_status}")
 
-        presenter.screen("6. SAFETY VALIDATION")
-        presenter.line(f"Temporary workspace: {presenter.success('PASS')}")
-        presenter.line(f"Syntax validation:   {presenter.success('PASS')}")
-        presenter.line(f"Tests:               {presenter.success('PASS')}")
+        presenter.section("6. VALIDATING THE CHANGE")
+        presenter.command("python -m compileall -q .")
+        presenter.command(
+            "python examples/runtime_demo/client_app.py --base-url http://127.0.0.1:<port>"
+        )
+        presenter.blank()
+        presenter.line("Temporary workspace: PASS")
+        presenter.line("Syntax validation:   PASS")
+        presenter.line("Tests:               PASS")
         presenter.cue("The patch is validated in an isolated temporary workspace.")
         presenter.pause("validation")
 
         cassette = cassette_from_evidence(failure)
-        before = _with_server(demo, port, "new", lambda: replay_cassette(cassette))
+        cassettes = demo / ".wiremend" / "runtime" / "cassettes"
+        before_cassette = cassettes / "before.json"
+        after_cassette = cassettes / "after.json"
+        write_cassette(before_cassette, cassette)
         patched = cassette_without_parameter(cassette, candidate.suggested_parameter or "")
+        write_cassette(after_cassette, patched)
+        before = _with_server(demo, port, "new", lambda: replay_cassette(cassette))
         after = _with_server(demo, port, "new", lambda: replay_cassette(patched))
+        before_replay_output = _with_server(
+            demo,
+            port,
+            "new",
+            lambda: _run_wiremend_cli(
+                demo,
+                ["runtime", "replay", "--cassette", ".wiremend/runtime/cassettes/before.json"],
+            ),
+        )
+        after_replay_output = _with_server(
+            demo,
+            port,
+            "new",
+            lambda: _run_wiremend_cli(
+                demo,
+                ["runtime", "replay", "--cassette", ".wiremend/runtime/cassettes/after.json"],
+            ),
+        )
         comparison = compare_behavior(before, after, expected_error_contains=EXPECTED_ERROR)
         _expect(
             before.status_code == 400,
@@ -260,31 +309,39 @@ def main() -> None:
             f"expected replay after HTTP 200, got {after.status_code}",
         )
         _expect(comparison.behavior_improved, "expected observed failure to be removed")
+        _expect("Replay: HTTP 400" in before_replay_output, "wiremend replay missed HTTP 400")
+        _expect("Replay: HTTP 200" in after_replay_output, "wiremend replay missed HTTP 200")
 
-        presenter.screen("7. REPLAY")
-        presenter.line(f"Before repair: {presenter.failure('HTTP 400')}")
-        presenter.line(f"After repair:  {presenter.success('HTTP 200')}")
+        presenter.section("7. REPLAYING THE FAILURE")
+        presenter.command(
+            "wiremend runtime replay --cassette .wiremend/runtime/cassettes/before.json"
+        )
+        presenter.command(
+            "wiremend runtime replay --cassette .wiremend/runtime/cassettes/after.json"
+        )
         presenter.blank()
-        presenter.big("400  →  200")
+        presenter.line("Before repair: HTTP 400")
+        presenter.line("After repair:  HTTP 200")
         presenter.blank()
-        presenter.line(presenter.success("✓ Observed failure reproduced and removed"))
+        presenter.big("400  ->  200")
+        presenter.blank()
+        presenter.line("[OK] Observed failure reproduced and removed")
         presenter.line("Observed failure reproduced and removed: YES")
         presenter.cue("Replay proves the observed failure was reproduced and then removed.")
         presenter.pause("replay")
 
-    presenter.screen("WIREMEND")
+    presenter.section("WIREMEND")
     presenter.big("WIREMEND")
     presenter.blank()
-    presenter.line("API contract never changed.")
+    presenter.line("The API contract never changed.")
     presenter.line("The application still broke.")
     presenter.blank()
-    presenter.line("WireMend:")
-    presenter.line("detected it")
-    presenter.line("→ found the source")
-    presenter.line("→ repaired it")
-    presenter.line("→ validated it")
+    presenter.line("WireMend detected the failure,")
+    presenter.line("found the source,")
+    presenter.line("repaired it,")
+    presenter.line("and validated the change.")
     presenter.blank()
-    presenter.big("400 → 200")
+    presenter.big("400 -> 200")
     presenter.blank()
     presenter.line("Repair API integrations")
     presenter.line("from contracts and runtime evidence.")
@@ -298,18 +355,26 @@ class Presenter:
     def __init__(self, *, mode: str, voiceover_cues: bool) -> None:
         self.mode = mode
         self.voiceover_cues = voiceover_cues
-        self.color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
         self.delay_override = os.environ.get("WIREMEND_DEMO_DELAY")
 
-    def screen(self, title: str) -> None:
+    def intro(self) -> None:
         print()
-        print("=" * 60)
-        print(self.strong(title))
-        print("=" * 60)
+        print("WIREMEND")
+        print()
+
+    def section(self, title: str) -> None:
+        print()
+        print("-" * 60)
+        print(title)
+        print("-" * 60)
+        print()
+
+    def command(self, command: str) -> None:
+        print(f"$ {command}")
         print()
 
     def big(self, text: str) -> None:
-        print(self.strong(text))
+        print(text)
 
     def line(self, text: str) -> None:
         print(text)
@@ -334,21 +399,16 @@ class Presenter:
             time.sleep(delay)
 
     def strong(self, text: str) -> str:
-        return self._style(text, "1")
+        return text
 
     def success(self, text: str) -> str:
-        return self._style(text, "1;32")
+        return text
 
     def failure(self, text: str) -> str:
-        return self._style(text, "1;31")
+        return text
 
     def diagnosis(self, text: str) -> str:
-        return self._style(text, "1;36")
-
-    def _style(self, text: str, code: str) -> str:
-        if not self.color:
-            return text
-        return f"\033[{code}m{text}\033[0m"
+        return text
 
 
 def _expect(condition: bool, message: str) -> None:
@@ -424,6 +484,32 @@ def _extract_error_text(body: Any) -> str:
         if isinstance(error, dict) and isinstance(error.get("message"), str):
             return error["message"]
     return json.dumps(body, sort_keys=True) if not isinstance(body, str) else body
+
+
+def _run_wiremend_cli(cwd: Path, args: list[str]) -> str:
+    command = [_wiremend_executable(), *args]
+    completed = subprocess.run(
+        command,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "wiremend command failed\n"
+            f"command: {' '.join(command)}\n"
+            f"stdout:\n{completed.stdout}\n"
+            f"stderr:\n{completed.stderr}"
+        )
+    return completed.stdout
+
+
+def _wiremend_executable() -> str:
+    candidate = Path(sys.executable).with_name("wiremend")
+    if candidate.exists():
+        return str(candidate)
+    return "wiremend"
 
 
 def _compact_patch(patch: str) -> str:

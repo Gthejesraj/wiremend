@@ -17,6 +17,11 @@ def test_launch_demo_script_fast_mode() -> None:
 
     assert result.returncode == 0, result.stderr
     output = result.stdout
+    assert "\x1b" not in output
+    assert "\r" not in output
+    assert "$ wiremend runtime inspect" in output
+    assert "$ wiremend runtime migrate" in output
+    assert "$ wiremend runtime replay" in output
     assert "OpenAPI hash before: 7f6b04f3" in output
     assert "OpenAPI hash after:  7f6b04f3" in output
     assert "CONTRACT CHANGED: NO" in output
@@ -27,7 +32,7 @@ def test_launch_demo_script_fast_mode() -> None:
     assert "temperature=0.3" in output
     assert "Before repair: HTTP 400" in output
     assert "After repair:  HTTP 200" in output
-    assert "400  →  200" in output
+    assert "400  ->  200" in output
     assert "Observed failure reproduced and removed: YES" in output
     assert "Demo PASS" in output
     assert _git_status() == before
