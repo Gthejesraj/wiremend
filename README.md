@@ -377,6 +377,8 @@ evidence guidelines.
 Bug reports, focused feature requests, and sanitized runtime compatibility
 reports are welcome through the GitHub issue templates.
 
+See [`ROADMAP.md`](ROADMAP.md) for planned work and contribution areas.
+
 Please do not include credentials, tokens, raw runtime payloads, or private API
 data.
 
