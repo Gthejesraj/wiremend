@@ -19,6 +19,7 @@ def test_launch_demo_script_fast_mode() -> None:
     output = result.stdout
     assert "OpenAPI hash before: 7f6b04f3" in output
     assert "OpenAPI hash after:  7f6b04f3" in output
+    assert "CONTRACT CHANGED: NO" in output
     assert "HTTP 200" in output
     assert "HTTP 400" in output
     assert "CONTRACT_MISMATCH" in output
@@ -26,6 +27,7 @@ def test_launch_demo_script_fast_mode() -> None:
     assert "temperature=0.3" in output
     assert "Before repair: HTTP 400" in output
     assert "After repair:  HTTP 200" in output
+    assert "400  →  200" in output
     assert "Observed failure reproduced and removed: YES" in output
     assert "Demo PASS" in output
     assert _git_status() == before

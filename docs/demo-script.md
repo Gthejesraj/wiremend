@@ -8,13 +8,19 @@ when the provider OpenAPI contract has not changed.
 For a polished screen-recording version, run the one-command local demo:
 
 ```bash
-./scripts/demo.sh
+./scripts/demo.sh --recording
 ```
 
 For instant verification with no presentation pauses:
 
 ```bash
 ./scripts/demo.sh --fast
+```
+
+For optional narration prompts while practicing:
+
+```bash
+./scripts/demo.sh --recording --voiceover-cues
 ```
 
 The demo uses only localhost servers. It does not call OpenAI, GitHub, external
